@@ -43,6 +43,11 @@ say()  { printf '%s\n' "${c_cyn}==>${c_rst} $*"; }
 ok()   { printf '%s\n' "${c_grn}OK${c_rst}  $*"; }
 warn() { printf '%s\n' "${c_yel}!!${c_rst}  $*"; }
 die()  { printf '%s\n' "${c_red}xx${c_rst}  $*" >&2; exit 1; }
+mark_owned() {
+  install -d -m 700 "$DB_DIR/.owned"
+  : > "$DB_DIR/.owned/$1"
+  chmod 600 "$DB_DIR/.owned/$1"
+}
 
 [ "$(id -u)" = 0 ] || die "Please run as root (sudo)."
 
@@ -146,11 +151,39 @@ if [ "$need_node" = 1 ]; then
 fi
 ok "node $(node -v)"
 
+# Build JSON request bodies without shell interpolation. Arguments are sent to
+# Node over a NUL-delimited stdin stream, so quotes, backslashes and newlines in
+# operator input stay data and never alter the JSON structure.
+json_body() { # key type value ... ; type = string|boolean|number|json
+  printf '%s\0' "$@" | node -e '
+    const fs = require("node:fs");
+    const parts = fs.readFileSync(0).toString("utf8").split("\0");
+    if (parts.at(-1) === "") parts.pop();
+    if (parts.length % 3) process.exit(2);
+    const out = {};
+    for (let i = 0; i < parts.length; i += 3) {
+      const [key, type, raw] = parts.slice(i, i + 3);
+      if (type === "string") out[key] = raw;
+      else if (type === "boolean") out[key] = raw === "true";
+      else if (type === "number") {
+        const n = Number(raw);
+        if (!Number.isFinite(n)) process.exit(2);
+        out[key] = n;
+      } else if (type === "json") out[key] = JSON.parse(raw);
+      else process.exit(2);
+    }
+    process.stdout.write(JSON.stringify(out));
+  '
+}
+
 # ---- xray-core ---------------------------------------------------------------
 if ! command -v xray >/dev/null 2>&1 && [ ! -x /usr/local/bin/xray ]; then
   say "Installing xray-core"
-  bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install >/dev/null 2>&1 \
-    || die "xray-core install failed."
+  if bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install >/dev/null 2>&1; then
+    mark_owned xray
+  else
+    die "xray-core install failed."
+  fi
 fi
 XRAY_BIN="$(command -v xray || echo /usr/local/bin/xray)"
 ok "xray $("$XRAY_BIN" version 2>/dev/null | head -1 | awk '{print $2}')"
@@ -179,6 +212,7 @@ if [ ! -x "$SINGBOX_BIN" ]; then
   for attempt in 1 2 3; do
     if curl -fsSL "$SINGBOX_URL" -o /tmp/sb.gz && gunzip -f /tmp/sb.gz \
        && mv -f /tmp/sb "$SINGBOX_BIN" && chmod +x "$SINGBOX_BIN"; then
+      mark_owned sing-box-nova
       break
     fi
     warn "sing-box download failed (try $attempt), retrying..."; sleep 3
@@ -204,6 +238,7 @@ User=root
 [Install]
 WantedBy=multi-user.target
 UNIT
+  mark_owned sing-box-service
   systemctl daemon-reload
   systemctl enable sing-box >/dev/null 2>&1 || true
   HAS_SINGBOX=1
@@ -211,9 +246,13 @@ UNIT
   # grpcurl: the agent uses it to read sing-box's per-user stats for quota.
   if ! command -v grpcurl >/dev/null 2>&1; then
     garch="$(uname -m)"; case "$garch" in aarch64) garch=arm64;; x86_64) garch=x86_64;; esac
-    curl -fsSL "https://github.com/fullstorydev/grpcurl/releases/download/v1.9.1/grpcurl_1.9.1_linux_${garch}.tar.gz" -o /tmp/grpcurl.tgz 2>/dev/null \
+    if curl -fsSL "https://github.com/fullstorydev/grpcurl/releases/download/v1.9.1/grpcurl_1.9.1_linux_${garch}.tar.gz" -o /tmp/grpcurl.tgz 2>/dev/null \
       && tar -xzf /tmp/grpcurl.tgz -C /usr/local/bin grpcurl 2>/dev/null \
-      && chmod +x /usr/local/bin/grpcurl 2>/dev/null || warn "grpcurl install failed; Hysteria2 usage will not be metered."
+      && chmod +x /usr/local/bin/grpcurl 2>/dev/null; then
+      mark_owned grpcurl
+    else
+      warn "grpcurl install failed; Hysteria2 usage will not be metered."
+    fi
   fi
 else
   warn "Could not install sing-box; the node will run without Hysteria2."
@@ -240,18 +279,23 @@ fi
 # "Tor exit" / "Psiphon exit" toggle simply has nothing behind it.
 if ! command -v tor >/dev/null 2>&1; then
   say "Installing Tor (local SOCKS exit on 9050)"
-  DEBIAN_FRONTEND=noninteractive apt-get install -y tor >/dev/null 2>&1 \
-    && systemctl enable --now tor >/dev/null 2>&1 && ok "Tor installed" \
-    || warn "Could not install Tor; the Tor exit will be unavailable."
+  if DEBIAN_FRONTEND=noninteractive apt-get install -y tor >/dev/null 2>&1 \
+     && systemctl enable --now tor >/dev/null 2>&1; then
+    mark_owned tor
+    ok "Tor installed"
+  else
+    warn "Could not install Tor; the Tor exit will be unavailable."
+  fi
 fi
-if [ ! -x /etc/psiphon/psiphon-tunnel-core-x86_64 ]; then
+arch="$(uname -m)"; pbin="psiphon-tunnel-core-x86_64"
+[ "$arch" = "aarch64" ] && pbin="psiphon-tunnel-core-arm64"
+if [ ! -x "/etc/psiphon/$pbin" ]; then
   say "Installing Psiphon (local SOCKS exit on 1080)"
   mkdir -p /etc/psiphon
-  arch="$(uname -m)"; pbin="psiphon-tunnel-core-x86_64"
-  [ "$arch" = "aarch64" ] && pbin="psiphon-tunnel-core-arm64"
   if curl -fsSL -o /etc/psiphon/"$pbin" "https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/master/linux/$pbin" \
      && curl -fsSL -o /etc/psiphon/psiphon.config "https://raw.githubusercontent.com/IRNova/Nova-Server/main/psiphon.config"; then
     chmod +x /etc/psiphon/"$pbin"
+    mark_owned psiphon
     cat > /etc/systemd/system/psiphon.service <<PSI
 [Unit]
 Description=Psiphon tunnel (local SOCKS exit for Nova)
@@ -293,7 +337,7 @@ if ! command -v backhaul >/dev/null 2>&1; then
   say "Installing Backhaul tunnel backend"
   if curl -fsSL -o /tmp/backhaul.tgz "https://github.com/Musixal/Backhaul/releases/latest/download/backhaul_linux_${garch}.tar.gz" \
      && tar -xzf /tmp/backhaul.tgz -C /usr/local/bin backhaul 2>/dev/null; then
-    chmod +x /usr/local/bin/backhaul && ok "Backhaul installed"
+    chmod +x /usr/local/bin/backhaul && mark_owned backhaul && ok "Backhaul installed"
   else
     warn "Could not install Backhaul; that tunnel backend will be unavailable."
   fi
@@ -309,7 +353,7 @@ if ! command -v backpack >/dev/null 2>&1; then
     want="$(grep -i "backpack_linux_${garch}.tar.gz" /tmp/backpack.sums 2>/dev/null | awk '{print $1}' | head -1)"
     got="$(sha256sum /tmp/backpack.tgz 2>/dev/null | awk '{print $1}')"
     if [ -n "$want" ] && [ "$want" = "$got" ] && tar -xzf /tmp/backpack.tgz -C /usr/local/bin backpack 2>/dev/null; then
-      chmod +x /usr/local/bin/backpack && ok "BackPack installed (checksum verified)"
+      chmod +x /usr/local/bin/backpack && mark_owned backpack && ok "BackPack installed (checksum verified)"
     else
       warn "BackPack checksum mismatch or extract failed; skipping that backend."
     fi
@@ -325,7 +369,7 @@ if ! command -v rathole >/dev/null 2>&1; then
   rurl="$(gh_asset rapiz1/rathole "$rmatch")"
   if [ -n "$rurl" ] && curl -fsSL -o /tmp/rathole.zip "$rurl" \
      && unzip -o /tmp/rathole.zip -d /usr/local/bin rathole >/dev/null 2>&1; then
-    chmod +x /usr/local/bin/rathole && ok "rathole installed"
+    chmod +x /usr/local/bin/rathole && mark_owned rathole && ok "rathole installed"
   else
     warn "Could not install rathole; that tunnel backend will be unavailable."
   fi
@@ -339,7 +383,7 @@ if ! command -v wstunnel >/dev/null 2>&1; then
   wurl="$(gh_asset erebe/wstunnel "linux_${warch}.tar.gz")"
   if [ -n "$wurl" ] && curl -fsSL "$wurl" -o /tmp/wstunnel.tgz \
      && tar -xzf /tmp/wstunnel.tgz -C /usr/local/bin wstunnel 2>/dev/null; then
-    chmod +x /usr/local/bin/wstunnel && ok "wstunnel installed"
+    chmod +x /usr/local/bin/wstunnel && mark_owned wstunnel && ok "wstunnel installed"
   else
     warn "Could not install wstunnel; that tunnel backend will be unavailable."
   fi
@@ -498,6 +542,30 @@ systemctl enable nova-agent >/dev/null 2>&1 || true
 # updates an existing node.
 systemctl restart nova-agent >/dev/null 2>&1 || die "Could not start nova-agent."
 
+# A reinstall can start with an existing secret panel path in the persistent DB.
+# Read it locally so installer API calls use the real path instead of receiving
+# the deliberate root-path 404 decoy. This is also what lets a recreated Docker
+# container restore its image-layer runtime without resetting panel state.
+LOCAL_STATE="$(
+  NOVA_DB="$DB_DIR/nova.db" node -e '
+    import("/opt/nova-node-agent/src/kv/sqlite.mjs").then(async ({ openKv }) => {
+      const kv = openKv(process.env.NOVA_DB);
+      try {
+        const s = JSON.parse(await kv.get("network-settings.json") || "{}");
+        const p = String(s.panelPath || "").replace(/^\/+|\/+$/g, "");
+        const safe = /^[A-Za-z0-9_-]{3,64}$/.test(p) ? p : "";
+        process.stdout.write(safe + "|" + (s.nodeMode === true ? "1" : "0"));
+      } finally {
+        kv.close();
+      }
+    }).catch(() => process.stdout.write("|0"));
+  ' 2>/dev/null || true
+)"
+LOCAL_PANEL_PATH="${LOCAL_STATE%%|*}"
+PERSISTED_NODE_MODE="${LOCAL_STATE##*|}"
+B=http://127.0.0.1:8088
+[ -n "$LOCAL_PANEL_PATH" ] && B="$B/$LOCAL_PANEL_PATH"
+
 # Wait for the agent's local API to answer /install/status with a real JSON body,
 # and read whether the panel is already configured. Reading the actual state (not
 # just "did any HTTP code come back") is what lets us tell a genuine re-install
@@ -505,7 +573,7 @@ systemctl restart nova-agent >/dev/null 2>&1 || die "Could not start nova-agent.
 # the installer skip configuring a fresh node.
 CONFIGURED=""
 for i in $(seq 1 40); do
-  RESP="$(curl -fsS "http://127.0.0.1:8088/install/status" 2>/dev/null || true)"
+  RESP="$(curl -fsS "$B/install/status" 2>/dev/null || true)"
   case "$RESP" in
     *'"configured"'*)
       case "$RESP" in *'"configured":true'*) CONFIGURED=true;; *) CONFIGURED=false;; esac
@@ -513,14 +581,34 @@ for i in $(seq 1 40); do
   esac
   sleep 1
 done
+# Managed nodes intentionally have no local admin password, so their public
+# install status reports configured=false. The persisted nodeMode setting is
+# authoritative during an idempotent runtime restore and prevents the installer
+# from reopening or replaying first-claim and enrollment.
+if [ "$PERSISTED_NODE_MODE" = 1 ]; then
+  CONFIGURED=true
+  NODE_MODE=0
+  NOVA_INSTALL_RESUME=0
+  NOVA_ADMIN_PASS=""
+  NOVA_DOMAIN=""
+  NOVA_DOMAIN_EMAIL=""
+  NOVA_PANEL_PATH=""
+  NOVA_PANEL_PORT=""
+fi
 [ -n "$CONFIGURED" ] || die "The agent did not respond in time. Check: journalctl -u nova-agent -n 50"
 ok "agent running"
 
 # ---- configure the panel -----------------------------------------------------
 ADMIN_PASS="${NOVA_ADMIN_PASS:-$(openssl rand -base64 12 | tr -dc 'A-Za-z0-9' | head -c 14)}"
 UA='User-Agent: Nova/1.0.0 (desktop; sing-box)'
-B=http://127.0.0.1:8088
 CJ="$(mktemp)"
+FRESH_SETUP=0
+[ "$CONFIGURED" = false ] && FRESH_SETUP=1
+if [ "$CONFIGURED" = true ] && [ "${NOVA_INSTALL_RESUME:-0}" = 1 ]; then
+  [ -n "${NOVA_ADMIN_PASS:-}" ] || die "Interrupted install recovery requires NOVA_ADMIN_PASS."
+  FRESH_SETUP=1
+  warn "Resuming an interrupted first-time setup."
+fi
 
 say "Setting up the panel"
 if [ "$CONFIGURED" = true ]; then
@@ -533,9 +621,16 @@ else
   # NOT be mistaken for "already configured" (that would skip host, protocols,
   # the panel path and the starter user, leaving the node half-set-up).
   SET_OK=0
+  CLAIM_FILE="${NOVA_INSTALL_CLAIM_FILE:-$CERT_DIR/install-claim}"
+  CLAIM_TOKEN="$(tr -d '[:space:]' < "$CLAIM_FILE" 2>/dev/null || true)"
+  if [[ ! "$CLAIM_TOKEN" =~ ^[A-Fa-f0-9]{32}$ ]]; then
+    die "The agent did not create a valid install claim token. Check: journalctl -u nova-agent -n 50"
+  fi
+  PASS_BODY="$(json_body password string "$ADMIN_PASS")"
   for i in $(seq 1 10); do
     if curl -fsS -c "$CJ" -X POST "$B/install/set" -H "$UA" -H 'Content-Type: application/json' \
-      -d "{\"password\":\"$ADMIN_PASS\"}" >/dev/null 2>&1; then SET_OK=1; break; fi
+      -H "X-Nova-Install-Claim: $CLAIM_TOKEN" \
+      --data-binary @- <<< "$PASS_BODY" >/dev/null 2>&1; then SET_OK=1; break; fi
     # If a concurrent run set it in the meantime, stop and keep that password.
     if curl -fsS "$B/install/status" 2>/dev/null | grep -q '"configured":true'; then
       warn "Panel already configured; keeping the existing password."
@@ -546,18 +641,27 @@ else
   [ "$SET_OK" = 1 ] || die "Could not set the admin password (agent not responding). Check: journalctl -u nova-agent -n 50"
 fi
 # Log in (works whether we just set it or it already existed and the caller passed NOVA_ADMIN_PASS).
+LOGIN_OK=0
 if [ "${NOVA_ADMIN_PASS:-}" != "" ]; then
-  curl -fsS -c "$CJ" -X POST "$B/login" -H "$UA" -H 'Content-Type: application/json' \
-    -d "{\"password\":\"$NOVA_ADMIN_PASS\"}" >/dev/null 2>&1 || true
+  LOGIN_BODY="$(json_body password string "$NOVA_ADMIN_PASS")"
+  if curl -fsS -c "$CJ" -X POST "$B/login" -H "$UA" -H 'Content-Type: application/json' \
+    --data-binary @- <<< "$LOGIN_BODY" >/dev/null 2>&1; then
+    LOGIN_OK=1
+  fi
+fi
+if [ "$CONFIGURED" = true ] && [ "$FRESH_SETUP" = 1 ] && [ "$LOGIN_OK" != 1 ]; then
+  die "Could not authenticate to resume the interrupted first-time setup."
 fi
 
-# Seed host and the standard protocol set only on a genuinely fresh install.
-# Re-running the installer upgrades binaries without overwriting an operator's
-# later protocol choices.
-if [ "$CONFIGURED" = false ]; then
+# Seed host and the standard protocol set only on a genuinely fresh install or
+# an explicitly resumed Docker first boot. Normal upgrades never overwrite an
+# operator's later protocol choices.
+if [ "$FRESH_SETUP" = 1 ]; then
   HY2=false; [ "${HAS_SINGBOX:-0}" = 1 ] && HY2=true
+  PROTOCOLS_BODY="$(json_body vless boolean true vmess boolean true trojan boolean true hysteria2 boolean "$HY2")"
+  SETTINGS_BODY="$(json_body host string "$HOST" insecure boolean "$INSECURE" protocols json "$PROTOCOLS_BODY")"
   if ! curl -fsS -b "$CJ" -X POST "$B/admin/network-settings.json" -H "$UA" -H 'Content-Type: application/json' \
-    -d "{\"host\":\"$HOST\",\"insecure\":$INSECURE,\"protocols\":{\"vless\":true,\"vmess\":true,\"trojan\":true,\"hysteria2\":$HY2}}" >/dev/null 2>&1; then
+    --data-binary @- <<< "$SETTINGS_BODY" >/dev/null 2>&1; then
     warn "Could not seed the initial protocol settings; finish setup from the panel."
   fi
 fi
@@ -566,13 +670,15 @@ fi
 # allowlist means every current and future all-users inbound is included in its
 # personal subscription. Managed nodes receive users from their parent panel,
 # and upgrades must never recreate a user an operator intentionally deleted.
-if [ "$CONFIGURED" = false ] && [ "$NODE_MODE" != 1 ]; then
+if [ "$FRESH_SETUP" = 1 ] && [ "$NODE_MODE" != 1 ]; then
   USER_COUNT="$(curl -fsS -b "$CJ" "$B/admin/network-settings.json" -H "$UA" 2>/dev/null \
     | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log((JSON.parse(s).users||[]).length)}catch{console.log(0)}})" 2>/dev/null || echo 0)"
   if [ "${USER_COUNT:-0}" = 0 ]; then
     UUID="$(cat /proc/sys/kernel/random/uuid)"
+    USER_BODY="$(json_body id string me uuid string "$UUID" email string me enabled boolean true)"
+    ADD_USER_BODY="$(json_body action string add user json "$USER_BODY")"
     if ! curl -fsS -b "$CJ" -X POST "$B/admin/users.json" -H "$UA" -H 'Content-Type: application/json' \
-      -d "{\"action\":\"add\",\"user\":{\"id\":\"me\",\"uuid\":\"$UUID\",\"email\":\"me\",\"enabled\":true}}" >/dev/null 2>&1; then
+      --data-binary @- <<< "$ADD_USER_BODY" >/dev/null 2>&1; then
       warn "Could not create the starter user; add one from the Users page."
     fi
   fi
@@ -582,11 +688,11 @@ fi
 # the node over to it. Needs port 80 reachable and the domain's DNS pointing here.
 if [ -n "${NOVA_DOMAIN:-}" ]; then
   say "Getting a certificate for $NOVA_DOMAIN (Let's Encrypt)"
-  DBODY="{\"domain\":\"$NOVA_DOMAIN\",\"method\":\"letsencrypt\""
-  [ -n "${NOVA_DOMAIN_EMAIL:-}" ] && DBODY="$DBODY,\"email\":\"$NOVA_DOMAIN_EMAIL\""
-  DBODY="$DBODY}"
+  DOMAIN_ARGS=(domain string "$NOVA_DOMAIN" method string letsencrypt)
+  [ -n "${NOVA_DOMAIN_EMAIL:-}" ] && DOMAIN_ARGS+=(email string "$NOVA_DOMAIN_EMAIL")
+  DBODY="$(json_body "${DOMAIN_ARGS[@]}")"
   curl -fsS -b "$CJ" -X POST "$B/admin/domain" -H "$UA" -H 'Content-Type: application/json' \
-    -d "$DBODY" >/dev/null 2>&1 || true
+    --data-binary @- <<< "$DBODY" >/dev/null 2>&1 || true
   for i in $(seq 1 36); do
     sleep 5
     DST="$(curl -fsS -b "$CJ" "$B/admin/domain" -H "$UA" 2>/dev/null || true)"
@@ -606,17 +712,31 @@ ENROLLED=0
 if [ "$NODE_MODE" = 1 ]; then
   say "Registering this node with ${NOVA_JOIN_URL}"
   NODE_URL="https://$HOST"
+  NODE_CERT_DER=""
+  if [ "$INSECURE" = true ]; then
+    NODE_CERT_DER="$(openssl x509 -in "$CERT_DIR/origin.pem" -outform DER 2>/dev/null | base64 -w0 2>/dev/null || true)"
+  fi
   # Mint an owner-scoped API token on this node for the parent to use.
   NODE_TOKEN="$(curl -fsS -b "$CJ" -X POST "$B/admin/api-tokens" -H "$UA" -H 'Content-Type: application/json' \
     -d '{"name":"fleet-parent","role":"owner"}' 2>/dev/null | grep -oE '"token":"[^"]+"' | cut -d'"' -f4 || true)"
   if [ -z "$NODE_TOKEN" ]; then
     warn "Could not create an API token; this node was NOT registered. It still runs as a standalone panel."
+  elif [ "$INSECURE" = true ] && [ -z "$NODE_CERT_DER" ]; then
+    warn "Could not read this node's TLS certificate; enrollment was stopped before sending its owner token."
+  elif [ -n "${NOVA_JOIN_PIN:-}" ] && [[ ! "$NOVA_JOIN_PIN" =~ ^sha256//[A-Za-z0-9+/]{43}=$ ]]; then
+    warn "The main panel supplied an invalid certificate pin; enrollment was stopped."
   else
     NNAME="$(hostname -s 2>/dev/null || echo node)"
-    EBODY="{\"token\":\"$NOVA_JOIN_TOKEN\",\"url\":\"$NODE_URL\",\"apiToken\":\"$NODE_TOKEN\",\"name\":\"$NNAME\",\"insecure\":$INSECURE}"
-    # The parent may itself be on a self-signed cert, so allow an insecure TLS
-    # handshake for this one enrollment call (-k).
-    ERESP="$(curl -fsS -k -X POST "${NOVA_JOIN_URL%/}/nodes/enroll" -H 'Content-Type: application/json' -d "$EBODY" 2>/dev/null || true)"
+    EBODY="$(json_body token string "$NOVA_JOIN_TOKEN" url string "$NODE_URL" apiToken string "$NODE_TOKEN" name string "$NNAME" insecure boolean "$INSECURE" certDer string "$NODE_CERT_DER")"
+    # A domain parent is verified by the normal CA chain. A self-signed parent
+    # supplies its SPKI pin in the generated one-liner. curl enforces that pin
+    # even with -k, so a different certificate never receives the owner token.
+    # There is intentionally no unpinned -k fallback.
+    ENROLL_TLS=()
+    if [ -n "${NOVA_JOIN_PIN:-}" ]; then
+      ENROLL_TLS=(-k --pinnedpubkey "$NOVA_JOIN_PIN")
+    fi
+    ERESP="$(curl -fsS ${ENROLL_TLS[@]+"${ENROLL_TLS[@]}"} -X POST "${NOVA_JOIN_URL%/}/nodes/enroll" -H 'Content-Type: application/json' --data-binary @- <<< "$EBODY" 2>/dev/null || true)"
     case "$ERESP" in
       *'"ok":true'*) ENROLLED=1; ok "node registered with the main panel" ;;
       *) warn "The main panel did not accept the enrollment (token expired or address unreachable). Response: ${ERESP:-none}" ;;
@@ -659,25 +779,29 @@ fi
 # to a random secret path (NOVA_PANEL_PATH=none opts out); re-runs never touch
 # an existing path. The agent opens the extra port in ufw by itself on save.
 PANEL_PATH=""
-if [ "$ADMIN_PASS" != "(unchanged from a previous install)" ] || [ -n "${NOVA_ADMIN_PASS:-}" ]; then
+if [ "$FRESH_SETUP" = 1 ] || [ "$ADMIN_PASS" != "(unchanged from a previous install)" ] || [ -n "${NOVA_ADMIN_PASS:-}" ]; then
   if [ "${NOVA_PANEL_PATH:-}" = "none" ]; then
     PANEL_PATH=""
   elif [ -n "${NOVA_PANEL_PATH:-}" ]; then
     PANEL_PATH="$NOVA_PANEL_PATH"
-  elif [ "$ADMIN_PASS" != "(unchanged from a previous install)" ]; then
-    # fresh install, nothing chosen: generate a short random path
-    PANEL_PATH="p-$(openssl rand -hex 3)"
+  elif [ "$FRESH_SETUP" = 1 ] && [ -z "$LOCAL_PANEL_PATH" ]; then
+    # fresh install, nothing chosen: generate a random path with real entropy
+    # (128-bit; the old 3-byte/24-bit path was guessable). It only needs to be
+    # copy-pasted, never typed.
+    PANEL_PATH="p-$(openssl rand -hex 16)"
+  else
+    PANEL_PATH="$LOCAL_PANEL_PATH"
   fi
-  PBODY=""
-  [ -n "$PANEL_PATH" ] && PBODY="\"panelPath\":\"$PANEL_PATH\""
+  PANEL_ARGS=()
+  [ -n "$PANEL_PATH" ] && PANEL_ARGS+=(panelPath string "$PANEL_PATH")
   if [ -n "${NOVA_PANEL_PORT:-}" ]; then
-    [ -n "$PBODY" ] && PBODY="$PBODY,"
-    PBODY="$PBODY\"panelPort\":$NOVA_PANEL_PORT"
+    PANEL_ARGS+=(panelPort number "$NOVA_PANEL_PORT")
   fi
-  if [ -n "$PBODY" ]; then
+  if [ "${#PANEL_ARGS[@]}" -gt 0 ]; then
+    PBODY="$(json_body "${PANEL_ARGS[@]}")"
     say "Securing the panel (path/port)"
     if curl -fsS -b "$CJ" -X POST "$B/admin/network-settings.json" -H "$UA" -H 'Content-Type: application/json' \
-      -d "{$PBODY}" >/dev/null 2>&1; then
+      --data-binary @- <<< "$PBODY" >/dev/null 2>&1; then
       ok "panel access configured"
     else
       warn "Could not set the panel path/port; the panel stays at the root."
@@ -687,15 +811,14 @@ if [ "$ADMIN_PASS" != "(unchanged from a previous install)" ] || [ -n "${NOVA_AD
 fi
 rm -f "$CJ"
 
-# Return the panel to its first-run "create your password" screen unless the
-# operator pinned a password with NOVA_ADMIN_PASS. The temporary password above
-# only existed so this installer could seed host, protocols and a starter user
-# over the local API; clearing it now means the admin sets their own password on
-# first visit, and nothing else (host, users, settings) is touched.
+# SECURITY: we DELIBERATELY keep the admin password set (and print it below) rather
+# than clearing it for a "set your password on first visit" screen. Clearing it
+# left an unauthenticated window where anyone who reached the panel (only the
+# stealth path stood in the way, and nothing at all with NOVA_PANEL_PATH=none)
+# could POST /install/set and claim owner. With the password kept, /install/set is
+# closed (409) from the start; the operator signs in with the printed password and
+# can change it in Settings. Host, users and settings are untouched either way.
 FIRST_RUN=0
-if [ -z "${NOVA_ADMIN_PASS:-}" ] && [ "$ADMIN_PASS" != "(unchanged from a previous install)" ]; then
-  NOVA_DB="$DB_DIR/nova.db" node -e 'import("/opt/nova-node-agent/src/kv/sqlite.mjs").then(async m=>{const kv=m.openKv(process.env.NOVA_DB);await kv.delete("admin_pass");}).catch(()=>{})' >/dev/null 2>&1 && FIRST_RUN=1 || true
-fi
 sleep 2
 ok "panel configured; xray $(systemctl is-active xray 2>/dev/null)"
 
