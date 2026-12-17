@@ -1,3 +1,13 @@
+# Nova Server 1.94.6
+
+## Custom AmneziaWG profiles
+
+Open **Inbounds**, find **AmneziaWG** and choose **Custom** to preview a profile. Generate four non-overlapping header ranges or enter values manually. The editor checks the settings before you apply them. Generating a draft leaves the running tunnel unchanged.
+
+Existing presets remain available. Update managed nodes before using Custom on them. Header ranges require compatible version 3 tools. Applying a new profile can disconnect clients, so keep the previous configuration and plan to import matching settings on the devices.
+
+Startup now checks the active peer list after synchronization and retries temporary failures. Upload performance on some connections is still under investigation.
+
 # Nova Server 1.94.5
 
 Fresh Debian and Ubuntu installations now select compatible AmneziaWG packages
