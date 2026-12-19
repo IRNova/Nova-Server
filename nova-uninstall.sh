@@ -144,6 +144,8 @@ rm -rf /opt/nova-node-agent /opt/masterdnsvpn /opt/cottendns
 # and a staging dir an interrupted download could leave behind.
 rm -rf /opt/masterdnsvpn.nova-backup /opt/masterdnsvpn.nova-backup.unit /opt/masterdnsvpn.nova-backup.nounit /opt/masterdnsvpn.stage.*
 if owned sing-box-config; then rm -f /etc/sing-box/config.json; fi
+# Only Nova writes the applied marker, so it goes whether or not the config was ours.
+rm -f /etc/sing-box/config.json.applied
 rmdir /etc/sing-box 2>/dev/null || true
 if owned psiphon; then
   rm -f /etc/psiphon/psiphon-tunnel-core-x86_64

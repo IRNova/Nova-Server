@@ -1,3 +1,11 @@
+# Nova Server 1.94.7
+
+## Fewer Hysteria2, TUIC and NaiveProxy disconnects
+
+sing-box now restarts only when its configuration actually changes or when it is not running. Saving unrelated settings, such as an AmneziaWG change or a user edit that does not affect sing-box, no longer drops users connected over Hysteria2, TUIC or NaiveProxy.
+
+The uninstaller also removes the small marker file Nova keeps next to the sing-box configuration.
+
 # Nova Server 1.94.6
 
 ## Custom AmneziaWG profiles
