@@ -5,6 +5,7 @@
 #  Installs Docker if it is missing, fetches the Nova compose files, and starts
 #  the node in a container. Same options as the native installer, passed as env:
 #     NOVA_ADMIN_PASS  NOVA_DOMAIN  NOVA_DOMAIN_EMAIL  NOVA_PANEL_PATH  NOVA_PANEL_PORT
+#     NOVA_XRAY_VERSION
 #
 #  Run on a fresh Ubuntu/Debian VPS (Docker needs a real Linux host with host
 #  networking; it will not work on Docker Desktop for Mac/Windows):
@@ -112,6 +113,15 @@ for v in NOVA_ADMIN_PASS NOVA_DOMAIN NOVA_DOMAIN_EMAIL NOVA_PANEL_PATH NOVA_PANE
       die "$v must be a single line." ;;
   esac
 done
+# The Xray version is read again every time the container is recreated, so a
+# choice made earlier has to outlive a re-run that does not repeat it. The
+# one-time options above do not: they are already stored in the node's data.
+if [ -z "${NOVA_XRAY_VERSION:-}" ] && [ -f "$DIR/docker/.env" ]; then
+  NOVA_XRAY_VERSION="$(sed -n 's/^NOVA_XRAY_VERSION=//p' "$DIR/docker/.env" | tail -n 1 | tr -d "\"' \r")"
+  [ -z "$NOVA_XRAY_VERSION" ] || say "Keeping Xray version $NOVA_XRAY_VERSION from $DIR/docker/.env"
+fi
+[[ "${NOVA_XRAY_VERSION:-latest}" = latest || "$NOVA_XRAY_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || die "NOVA_XRAY_VERSION must be a full version such as 26.12.22, or latest."
 # umask BEFORE the redirection: it can hold NOVA_ADMIN_PASS, and a chmod after
 # the fact leaves the password briefly world-readable on disk. Single quotes so
 # a space or a '#' inside a value is not read as the start of a comment.
@@ -123,6 +133,7 @@ done
     printf "NOVA_DOMAIN_EMAIL='%s'\n" "${NOVA_DOMAIN_EMAIL:-}"
     printf "NOVA_PANEL_PATH='%s'\n" "${NOVA_PANEL_PATH:-}"
     printf "NOVA_PANEL_PORT='%s'\n" "${NOVA_PANEL_PORT:-}"
+    printf "NOVA_XRAY_VERSION='%s'\n" "${NOVA_XRAY_VERSION:-}"
   } > "$DIR/docker/.env"
 )
 chmod 600 "$DIR/docker/.env"

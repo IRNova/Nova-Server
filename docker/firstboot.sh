@@ -17,6 +17,7 @@ readonly AGENT_ARCHIVE=/opt/nova/release/nova-node-agent.tar.gz
 readonly AGENT_CHECKSUM=/opt/nova/release/nova-node-agent.tar.gz.sha256
 
 mkdir -p /var/lib/nova "$CERT_DIR"
+chmod 700 /var/lib/nova
 chown root:nogroup "$CERT_DIR" 2>/dev/null || true
 chmod 750 "$CERT_DIR" 2>/dev/null || true
 

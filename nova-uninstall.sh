@@ -97,6 +97,11 @@ if command -v ufw >/dev/null 2>&1; then
 fi
 rm -f /etc/systemd/system/nova-agent.service
 if owned sing-box-service; then rm -f /etc/systemd/system/sing-box.service; fi
+if owned sing-box-service; then
+  rm -f /etc/systemd/system/sing-box.service.d/zz-nova-mptcp.conf
+  # Only if empty: anything else in there belongs to the operator.
+  rmdir /etc/systemd/system/sing-box.service.d 2>/dev/null || true
+fi
 if owned psiphon; then rm -f /etc/systemd/system/psiphon.service; fi
 rm -f /etc/systemd/system/masterdnsvpn.service
 rm -f /etc/systemd/system/cottendns.service /etc/systemd/system/nova-tunnel.service
@@ -146,6 +151,8 @@ rm -rf /opt/masterdnsvpn.nova-backup /opt/masterdnsvpn.nova-backup.unit /opt/mas
 if owned sing-box-config; then rm -f /etc/sing-box/config.json; fi
 # Only Nova writes the applied marker, so it goes whether or not the config was ours.
 rm -f /etc/sing-box/config.json.applied
+# Copies a config change that was cut short leaves behind. They hold credentials.
+for f in /etc/sing-box/config.json /usr/local/etc/xray/config.json; do rm -f "$f.nova-old" "$f.nova-old.part" "$f.nova-old.for" "$f.nova-lock"; done
 rmdir /etc/sing-box 2>/dev/null || true
 if owned psiphon; then
   rm -f /etc/psiphon/psiphon-tunnel-core-x86_64
@@ -163,6 +170,8 @@ fi
 for artifact in sing-box-nova grpcurl backhaul backpack rathole wstunnel mtg mtg-multi mita; do
   if owned "$artifact"; then rm -f "/usr/local/bin/$artifact"; fi
 done
+# What an engine update that was killed half way leaves behind.
+if owned sing-box-nova; then rm -f "/usr/local/bin/sing-box-nova.nova-prev" "/usr/local/bin/sing-box-nova.nova-prev.pid"; fi
 # The two service accounts, but only the ones Nova created. `userdel` refuses
 # while a process is still running, which is why the units are stopped above.
 # Either marker: `mtg` on a node enrolled before 1.45.0, `mtgMulti` after it.

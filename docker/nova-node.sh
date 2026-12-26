@@ -22,6 +22,8 @@
 #                          generated on a fresh install; "none" = panel at the root.
 #     NOVA_PANEL_PORT=...   extra HTTPS port that serves only the panel (optional).
 #     NOVA_NO_PROMPT=1      never ask questions (use env values / defaults).
+#     NOVA_XRAY_VERSION=... Xray version for a NEW install, for example 26.12.22.
+#                          Unset or "latest" = the newest stable release.
 #
 #  Managed-node (fleet) mode: install a box that is driven from a main panel,
 #  with no panel of its own. The main panel's "Add node" button prints the exact
@@ -326,7 +328,7 @@ printf '   %-22s %s\n' "${FRONT_PORT:-443}/tcp" "panel and proxy front (public)"
 [ -n "${NOVA_PANEL_PORT:-}" ] \
   && printf '   %-22s %s\n' "$NOVA_PANEL_PORT/tcp" "extra panel port (public)"
 printf '   %-22s %s\n' "127.0.0.1:$NOVA_AGENT_PORT" "agent, loopback only"
-printf '   %-22s %s\n' "127.0.0.1:$NOVA_XRAY_API_PORT" "xray API, loopback only"
+printf '   %-22s %s\n' "@nova-xray-api-$NOVA_XRAY_API_PORT" "xray API, local socket, no TCP port"
 printf '   %s\n' "Protocol ports (mieru, MTProto, Hysteria2, AmneziaWG, Tor, Psiphon) are chosen in the panel later, and the panel refuses a port another Nova service already holds."
 
 # A public port already in use is reported and NOT changed. Nova cannot pick a
@@ -503,6 +505,31 @@ xray_installer() {
 #
 # Empty is not fatal: without --version the script does what it always did, so
 # if GitHub starts answering again nothing here has to change.
+#
+# NOVA_XRAY_VERSION picks one version instead of the newest. Unset is the right
+# choice for almost everyone: older releases miss security fixes, among them the
+# XHTTP crash fixed in 26.12.22 (XTLS/Xray-core#7578). A server that already has
+# xray is never changed by it.
+xray_version_valid() {
+  [[ "$1" = latest || "$1" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+xray_wanted_tag() {
+  case "${NOVA_XRAY_VERSION:-latest}" in
+    latest) xray_latest_tag ;;
+    *) printf 'v%s\n' "${NOVA_XRAY_VERSION#v}" ;;
+  esac
+}
+# The mirror holds one version, so it may stand in for "newest" but never for a
+# different version somebody asked for by name.
+xray_mirror_allowed() {
+  case "${NOVA_XRAY_VERSION:-latest}" in
+    latest|"$XRAY_MIRROR_VERSION"|"v$XRAY_MIRROR_VERSION") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+xray_chosen_failed() {
+  die "could not install Xray $NOVA_XRAY_VERSION, the version set in NOVA_XRAY_VERSION. Nothing else was installed in its place. Check that this release exists and that the server can reach github.com, or unset NOVA_XRAY_VERSION to get the newest release."
+}
 xray_latest_tag() {
   curl -fsSL --max-time 30 -H "Accept: application/vnd.github.v3+json" \
     "https://api.github.com/repos/XTLS/Xray-core/releases/latest" 2>/dev/null \
@@ -526,15 +553,15 @@ xray_latest_tag() {
 # The archive is checked against a pinned hash before anything is unpacked. The
 # mirror is a copy we control, which makes it a supply-chain root, so it gets
 # the same treatment as every other pinned download in this file.
-XRAY_MIRROR_VERSION="26.3.27"
-XRAY_MIRROR_BASE="${NOVA_XRAY_MIRROR_URL:-https://github.com/IRNova/Tools/releases/download/xray}"
+XRAY_MIRROR_VERSION="26.12.22"
+XRAY_MIRROR_BASE="${NOVA_XRAY_MIRROR_URL:-https://github.com/IRNova/Tools/releases/download/xray-26.12.22}"
 xray_from_mirror() {
   _arch="$(uname -m)"
   case "$_arch" in
     x86_64|amd64)  _asset="Xray-linux-64.zip"
-                   _sum="23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae" ;;
+                   _sum="70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e" ;;
     aarch64|arm64) _asset="Xray-linux-arm64-v8a.zip"
-                   _sum="4d30283ae614e3057f730f67cd088a42be6fdf91f8639d82cb69e48cde80413c" ;;
+                   _sum="8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6" ;;
     *) return 1 ;;
   esac
   _d="$(mktemp -d)"
@@ -611,10 +638,13 @@ XUNIT
 
 if ! command -v xray >/dev/null 2>&1 && [ ! -x /usr/local/bin/xray ]; then
   say "Installing xray-core"
+  xray_version_valid "${NOVA_XRAY_VERSION:-latest}" \
+    || die "NOVA_XRAY_VERSION must be a full version such as 26.12.22, or latest."
   mkdir -p /usr/local/share/xray
   XRAY_SH="$(mktemp)"
   if ! xray_installer "$XRAY_SH"; then
     rm -f "$XRAY_SH"
+    xray_mirror_allowed || xray_chosen_failed
     warn "Could not reach GitHub for the xray installer; trying the Nova mirror."
     if xray_from_mirror; then
       mark_owned xray
@@ -625,7 +655,7 @@ if ! command -v xray >/dev/null 2>&1 && [ ! -x /usr/local/bin/xray ]; then
     XRAY_SH=""
   fi
   if [ -n "$XRAY_SH" ]; then
-  XRAY_TAG="$(xray_latest_tag || true)"
+  XRAY_TAG="$(xray_wanted_tag || true)"
   # An array, not `set --`: this script has its own positional parameters and
   # overwriting them here would be a nasty thing to leave behind.
   XRAY_ARGS=(install)
@@ -649,6 +679,7 @@ if ! command -v xray >/dev/null 2>&1 && [ ! -x /usr/local/bin/xray ]; then
     # are blocked independently of raw.githubusercontent.com. Falling through to
     # `die` here meant the mirror never fired on the failure it was written for,
     # while the release notes told operators it did.
+    xray_mirror_allowed || xray_chosen_failed
     warn "The xray installer ran but could not finish; trying the Nova mirror."
     if xray_from_mirror; then
       mark_owned xray
@@ -676,6 +707,96 @@ if [ -x /usr/local/bin/xray ] \
   warn "xray is installed but has no service unit; writing one."
   write_xray_unit || warn "Could not write the xray service unit."
 fi
+# ---- xray listeners are plain TCP, not MPTCP ---------------------------------
+# Go opens MPTCP listeners by default since 1.24. Xray turned that off in
+# 26.10.31 because of CVE-2026-98432, a remote hole in the Linux kernel's IPv4
+# TCP code that is thought to be far easier to reach through MPTCP. Older cores
+# need it done from outside, and on a newer one it does no harm. This narrows the
+# exposure; only a kernel update closes the hole.
+#
+# systemd keeps only the LAST GODEBUG it reads, so values set elsewhere are
+# carried over, and the zz- name sorts after an operator's override.conf. A
+# value carried over stays until this file is deleted. This covers xray.service
+# only: the Smart DNS relays set it in their own units, and sing-box is separate.
+# src/xray/manager.mjs (ensureXrayMptcpOff) follows the same rules for servers
+# that update from the panel, so the two never rewrite each other's file.
+#
+# What counts is the running process, not the file: a run that stopped between
+# the write and the restart is finished here, and xray is not restarted when it
+# already runs this way. An inbound that asks for MPTCP itself still gets it.
+mptcp_is_off() {
+  [ "$(printf '%s\n' "$1" | tr ',' '\n' | sed -n 's/^multipathtcp=//p' | tail -n 1)" = 0 ]
+}
+xray_unit_godebug() {
+  # One line, assignments split by spaces, one with a space inside in quotes. A
+  # GODEBUG= inside another variable's quoted value is not a setting.
+  systemctl show xray -p Environment --value 2>/dev/null | awk '{ n = length($0); t = ""; q = 0
+    for (i = 1; i <= n + 1; i++) { c = substr($0, i, 1)
+      if (i > n || (c == " " && !q)) { if (t ~ /^GODEBUG=/) v = substr(t, 9); t = ""; continue }
+      if (c == "\\") { i++; t = t substr($0, i, 1); continue }
+      if (c == "\"") { q = !q; continue }
+      t = t c } } END { print v }' || true
+}
+# A GODEBUG in an EnvironmentFile beats every Environment= line. Prints "=value",
+# or nothing when no such file sets it.
+xray_envfile_godebug() {
+  systemctl show xray -p EnvironmentFiles --value 2>/dev/null | sed 's/ (ignore_errors=[a-z]*)$//' | while IFS= read -r _p; do
+    for _f in $_p; do
+      if [ -f "$_f" ]; then sed -n 's/^[[:space:]]*GODEBUG=/=/p' "$_f"; fi
+    done
+  done | tr -d "\"'" | tail -n 1 || true
+}
+xray_running_mptcp_off() {
+  _pid="$(systemctl show xray -p MainPID --value 2>/dev/null || true)"
+  _env="${NOVA_PROC_DIR:-/proc}/${_pid:-0}/environ"
+  [ -r "$_env" ] || return 1
+  mptcp_is_off "$(tr '\0' '\n' < "$_env" | sed -n 's/^GODEBUG=//p' | tail -n 1)"
+}
+xray_mptcp_off() {
+  _dir="${NOVA_SYSTEMD_DIR:-/etc/systemd/system}/xray.service.d"
+  _file="$_dir/zz-nova-mptcp.conf"
+  # First, so an earlier run that wrote the file and stopped is seen as it is.
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  _now="$(xray_unit_godebug)"
+  if ! mptcp_is_off "$_now"; then
+    _keep="$(printf '%s\n' "$_now" | tr ',' '\n' | sed '/^multipathtcp=/d; /^$/d' | tr '\n' ',')"
+    # systemd ends an unquoted value at the first space and expands %.
+    _set="GODEBUG=${_keep}multipathtcp=0"
+    case "$_set" in *[!A-Za-z0-9=,._:/+-]*) _set="\"$(printf '%s' "$_set" | sed 's/[\\"]/\\&/g; s/%/%%/g')\"" ;; esac
+    _text="$(printf '[Service]\nEnvironment=%s' "$_set")"
+    if [ "$(cat "$_file" 2>/dev/null || true)" != "$_text" ]; then
+      install -d -m 0755 "$_dir" || return 1
+      printf '%s\n' "$_text" > "$_file.tmp" || return 1
+      chmod 0644 "$_file.tmp" || return 1
+      mv -f "$_file.tmp" "$_file" || return 1
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if ! mptcp_is_off "$(xray_unit_godebug)"; then
+      warn "MPTCP is still on for xray: another systemd setting overrides GODEBUG. Look for it with: systemctl cat xray"
+      return 0
+    fi
+  fi
+  _over="$(xray_envfile_godebug)"
+  if [ -n "$_over" ] && ! mptcp_is_off "${_over#=}"; then
+    warn "MPTCP is still on for xray: an EnvironmentFile of its service sets GODEBUG. Add multipathtcp=0 there and restart xray."
+    return 0
+  fi
+  systemctl is-active --quiet xray 2>/dev/null || return 0
+  if xray_running_mptcp_off; then return 0; fi
+  # A config this binary refuses would turn a restart into an outage, so a
+  # running service is then left alone until its next good start.
+  if ! "$(command -v xray || echo /usr/local/bin/xray)" run -test -config /usr/local/etc/xray/config.json >/dev/null 2>&1; then
+    warn "MPTCP will be off for xray after its next restart. It was not restarted now because its config does not pass the check."
+    return 0
+  fi
+  systemctl restart xray >/dev/null 2>&1 || true
+  sleep 1
+  xray_running_mptcp_off || warn "Could not confirm that MPTCP is off for the running xray. Check: systemctl status xray"
+  return 0
+}
+if ! xray_mptcp_off; then
+  die "could not turn off MPTCP for xray. Check that ${NOVA_SYSTEMD_DIR:-/etc/systemd/system} is writable and has free space, then run the installer again."
+fi
 # ---- xray runs as nobody, whatever wrote its unit ----------------------------
 # Nova writes everything xray reads or writes for nobody:nogroup: the config
 # (root:nogroup 0640), the certificate (root:nogroup 0640 under /etc/nova, which
@@ -688,6 +809,19 @@ fi
 # written for; it outranks the unit's own User= and survives upstream reruns.
 # The agent writes the same drop-in whenever it finds the unit on another user.
 xray_unit_user="$(systemctl show xray -p User --value 2>/dev/null || true)"
+# Upstream also creates this directory as root:xray 0750, and since 2026-11-07
+# its script resets a config.json that is already there to root:xray 0640. That
+# second part took xray down on every Docker recreate, where the config survives
+# in a volume and the upstream script runs again. Repair both, before the restart
+# below, even when a previous run already pinned the unit.
+if [ -d /usr/local/etc/xray ]; then
+  chgrp nogroup /usr/local/etc/xray
+  chmod 0750 /usr/local/etc/xray
+  if [ -f /usr/local/etc/xray/config.json ]; then
+    chgrp nogroup /usr/local/etc/xray/config.json
+    chmod 0640 /usr/local/etc/xray/config.json
+  fi
+fi
 if [ -n "$xray_unit_user" ] && [ "$xray_unit_user" != "nobody" ]; then
   say "Pinning the xray service user to nobody (its unit runs it as $xray_unit_user)"
   install -d -m 0755 "${NOVA_SYSTEMD_DIR:-/etc/systemd/system}/xray.service.d"
@@ -698,13 +832,6 @@ if [ -n "$xray_unit_user" ] && [ "$xray_unit_user" != "nobody" ]; then
     systemctl restart xray >/dev/null 2>&1 || true
   fi
   ok "xray service user pinned to nobody"
-fi
-# Upstream also creates this directory as root:xray 0750. Changing the unit
-# user and config file group alone leaves nobody unable to traverse it. Repair
-# the standard directory even when a previous run already pinned the unit.
-if [ -d /usr/local/etc/xray ]; then
-  chgrp nogroup /usr/local/etc/xray
-  chmod 0750 /usr/local/etc/xray
 fi
 XRAY_BIN="$(command -v xray || echo /usr/local/bin/xray)"
 ok "xray $("$XRAY_BIN" version 2>/dev/null | head -1 | awk '{print $2}')"
@@ -772,12 +899,18 @@ SINGBOX_STAMP="$CERT_DIR/singbox.sha256"
 #
 # --proto-redir keeps an https-to-http downgrade from being followed, and
 # --max-filesize keeps a hostile body from being read unbounded into awk.
-sb_want="$(curl -fsSL --max-time 20 --max-filesize 4096 --proto-redir '=https' "$SINGBOX_SHA_URL" 2>/dev/null \
-  | tr -d '\r' | awk 'NR==1 {print $1}' | tr 'A-F' 'a-f' || true)"
-case "$sb_want" in
-  *[!0-9a-f]* | "") sb_want="" ;;
-  *) [ "${#sb_want}" -eq 64 ] || sb_want="" ;;
-esac
+# Asked three times only when there is no sing-box yet: without a checksum
+# nothing is installed, so one dropped request would cost a new server Hysteria2.
+for sb_try in 1 2 3; do
+  sb_want="$(curl -fsSL --max-time 20 --max-filesize 4096 --proto-redir '=https' "$SINGBOX_SHA_URL" 2>/dev/null \
+    | tr -d '\r' | awk 'NR==1 {print $1}' | tr 'A-F' 'a-f' || true)"
+  case "$sb_want" in
+    *[!0-9a-f]* | "") sb_want="" ;;
+    *) [ "${#sb_want}" -eq 64 ] || sb_want="" ;;
+  esac
+  if [ -n "$sb_want" ] || [ -x "$SINGBOX_BIN" ] || [ -z "$SINGBOX_URL" ] || [ "$sb_try" = 3 ]; then break; fi
+  sleep 3
+done
 sb_have=""
 if [ -r "$SINGBOX_STAMP" ]; then
   sb_have="$(head -n 1 "$SINGBOX_STAMP" 2>/dev/null | awk '{print $1}' || true)"
@@ -802,11 +935,9 @@ fi
 # seconds for the life of the node, and the agent read the same failure as a
 # rejected config. The ELF header says which machine a build is for (byte 18,
 # little-endian: 3e00 is x86-64, b700 is aarch64); a file that is not an ELF
-# is not judged. Nothing is deleted here: deleting would send the next run down
-# the fresh-install path, which installs without a checksum when the sidecar is
-# unreachable, and that is a worse place for a root-run binary to come from
-# than staying broken. The unit is stopped, and the verified replacement is
-# requested through the ordinary update path, which refuses without a checksum.
+# is not judged. Nothing is deleted here. The unit is stopped, and the verified
+# replacement is requested through the ordinary update path, which refuses
+# without a checksum.
 sb_wrong_arch=0
 if [ -x "$SINGBOX_BIN" ] && [ "$(head -c 4 "$SINGBOX_BIN" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
   sb_machine="$(od -An -tx1 -j18 -N2 "$SINGBOX_BIN" 2>/dev/null | tr -d ' \n')"
@@ -833,18 +964,18 @@ if [ "$sb_need" = 1 ] && [ -z "$SINGBOX_URL" ]; then
   warn "No sing-box build is published for $(uname -m); Hysteria2 will be unavailable on this server."
   sb_need=0
 fi
+if [ "$sb_need" = 1 ] && [ -z "$sb_want" ]; then
+  # This binary runs as root, so bytes nobody vouched for are not installed, on
+  # a new server either. The rest of the node does not need sing-box.
+  warn "The sing-box checksum could not be fetched, so sing-box was not installed and Hysteria2 is unavailable. Re-run this installer when github.com is reachable."
+  sb_need=0
+fi
 
 if [ "$sb_need" = 1 ]; then
   if [ "$sb_replacing" = 1 ]; then
     say "Updating sing-box (Hysteria2)"
   else
     say "Installing sing-box (Hysteria2)"
-  fi
-  if [ -z "$sb_want" ]; then
-    # Say it out loud. An unreachable sidecar downgrades a fresh install to no
-    # verification at all, and for nodes behind Iran's filtering a blocked or
-    # 404'd request is an ordinary event, not an exotic one.
-    warn "sing-box checksum unavailable; installing without verifying the download."
   fi
   for attempt in 1 2 3; do
     # Two different temp locations, for two different reasons.
@@ -865,22 +996,32 @@ if [ "$sb_need" = 1 ]; then
     sb_dir="$(mktemp -d)"
     sb_tmp="$SINGBOX_BIN.new.$$"
     if curl -fsSL --max-time 300 --proto-redir '=https' "$SINGBOX_URL" -o "$sb_dir/sb.gz" \
-       && { [ -z "$sb_want" ] || sha_is "$sb_dir/sb.gz" "$sb_want"; } \
+       && sha_is "$sb_dir/sb.gz" "$sb_want" \
        && gunzip -f "$sb_dir/sb.gz" \
-       && install -m 0755 "$sb_dir/sb" "$sb_tmp" \
-       && mv -f "$sb_tmp" "$SINGBOX_BIN"; then
+       && install -m 0755 "$sb_dir/sb" "$sb_tmp"; then
+      # Ask the new core to read this server's config before it replaces one that
+      # works. Checked where it will be installed, because /tmp can be noexec. A
+      # core for another CPU cannot run at all, so there is nothing to protect.
+      sb_cfg="${NOVA_SINGBOX_CONFIG:-/etc/sing-box/config.json}"
+      if [ "$sb_replacing" = 1 ] && [ "$sb_wrong_arch" = 0 ] && [ -s "$sb_cfg" ] \
+         && ! "$sb_tmp" check -c "$sb_cfg" >/dev/null 2>&1; then
+        warn "The new sing-box cannot read this server's config, so the working sing-box was kept."
+        rm -rf "$sb_dir"
+        rm -f "$sb_tmp"
+        break
+      fi
+    fi
+    if [ -x "$sb_tmp" ] && mv -f "$sb_tmp" "$SINGBOX_BIN"; then
       mark_owned sing-box-nova
       rm -rf "$sb_dir"
-      if [ -n "$sb_want" ]; then
-        # /etc/nova does not exist yet on a fresh install: it is created much
-        # later, with the agent directories. Without this mkdir the redirection
-        # below fails, and under `set -euo pipefail` that ends the script, so
-        # every first install would die here having installed nothing else. That
-        # is the same shape as the 1.73.0 regression this release exists to fix.
-        mkdir -p "$CERT_DIR"
-        printf '%s\n' "$sb_want" > "$SINGBOX_STAMP"
-        chmod 0600 "$SINGBOX_STAMP"
-      fi
+      # /etc/nova does not exist yet on a fresh install: it is created much
+      # later, with the agent directories. Without this mkdir the redirection
+      # below fails, and under `set -euo pipefail` that ends the script, so
+      # every first install would die here having installed nothing else. That
+      # is the same shape as the 1.73.0 regression this release exists to fix.
+      mkdir -p "$CERT_DIR"
+      printf '%s\n' "$sb_want" > "$SINGBOX_STAMP"
+      chmod 0600 "$SINGBOX_STAMP"
       # A replaced binary is not in use until the service is bounced, and a node
       # that silently kept running the old one would make this whole change a
       # no-op wearing a success message.
@@ -925,6 +1066,54 @@ UNIT
   systemctl daemon-reload
   systemctl enable sing-box >/dev/null 2>&1 || true
   HAS_SINGBOX=1
+  # ---- sing-box listeners are plain TCP, not MPTCP ----
+  # Go opens MPTCP listeners by default since 1.24, and upstream sing-box leaves
+  # that on. CVE-2026-98432 is a remote hole in the Linux kernel's IPv4 TCP code
+  # that is thought to be far easier to reach through MPTCP. Every NaiveProxy
+  # inbound listens on a public TCP port, so it is exposed. Hysteria2 and TUIC
+  # are UDP, and the stats API is on loopback. This narrows the exposure; only a
+  # kernel update closes the hole.
+  #
+  # systemd keeps only the LAST GODEBUG it reads, so values set elsewhere are
+  # carried over, and the zz- name sorts after an operator's override.conf. A
+  # value carried over stays until this file is deleted. An EnvironmentFile
+  # would still win; nothing here writes one. Runs on every pass, so it also
+  # covers a server installed before this existed.
+  #
+  # systemctl prints every assignment on one line and quotes one whose value has
+  # a space, so splitting on spaces would take the text GODEBUG= from inside
+  # somebody else's value. This reads the quoting and prints the last real one.
+  singbox_godebug() {
+    awk '{ n = length($0); t = ""; q = 0
+      for (i = 1; i <= n + 1; i++) { c = substr($0, i, 1)
+        if (i > n || (c == " " && !q)) { if (t ~ /^GODEBUG=/) v = substr(t, 9); t = ""; continue }
+        if (c == "\\") { i++; t = t substr($0, i, 1); continue }
+        if (c == "\"") { q = !q; continue }
+        t = t c } } END { print v }'
+  }
+  singbox_mptcp_off() {
+    _dir="${NOVA_SYSTEMD_DIR:-/etc/systemd/system}/sing-box.service.d"
+    _now="$(systemctl show sing-box -p Environment --value 2>/dev/null | singbox_godebug || true)"
+    _keep="$(printf '%s\n' "$_now" | tr ',' '\n' | sed '/^multipathtcp=/d; /^$/d' | tr '\n' ',')"
+    _want="${_keep}multipathtcp=0"
+    if [ "$_now" = "$_want" ] && [ -f "$_dir/zz-nova-mptcp.conf" ]; then return 0; fi
+    install -d -m 0755 "$_dir" || return 1
+    # systemd ends an unquoted value at the first space and expands %.
+    _set="GODEBUG=$_want"
+    case "$_set" in *[!A-Za-z0-9=,._:/+-]*) _set="\"$(printf '%s' "$_set" | sed 's/[\\"]/\\&/g; s/%/%%/g')\"" ;; esac
+    printf '[Service]\nEnvironment=%s\n' "$_set" > "$_dir/zz-nova-mptcp.conf" || return 1
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    # A config this binary refuses would turn a restart into an outage, so a
+    # running service is then left alone until its next good start.
+    if systemctl is-active --quiet sing-box 2>/dev/null \
+      && "$SINGBOX_BIN" check -c /etc/sing-box/config.json >/dev/null 2>&1; then
+      systemctl restart sing-box >/dev/null 2>&1 || true
+    fi
+    return 0
+  }
+  if ! singbox_mptcp_off; then
+    warn "Could not turn MPTCP off for sing-box. NaiveProxy keeps working."
+  fi
   # Report WHICH sing-box this is, and prove it can load what Nova writes.
   #
   # The box may carry an unrelated sing-box from a distro package, and
@@ -1517,6 +1706,7 @@ chmod +x /usr/local/bin/nova-uninstall 2>/dev/null || true
 # ---- agent code --------------------------------------------------------------
 say "Fetching the Nova node agent"
 mkdir -p "$AGENT_DIR" "$DB_DIR" "$CERT_DIR"
+chmod 700 "$DB_DIR" # every customer and key is in there, and only root reads it
 # xray writes its access log here and runs as 'nobody'; create it up front owned by
 # that user so xray can write it (the agent also self-heals this, belt and braces).
 mkdir -p /var/log/nova && chown nobody:nogroup /var/log/nova 2>/dev/null || true
@@ -1721,6 +1911,7 @@ RestartSec=2
 MemoryMax=768M
 User=root
 StateDirectory=nova
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

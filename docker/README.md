@@ -73,6 +73,7 @@ docker compose logs -f nova-node
 | `NOVA_DOMAIN_EMAIL` | Email for certificate renewal notices (optional). |
 | `NOVA_PANEL_PATH` | Secret panel subpath. Blank generates a random one; `none` keeps the panel at the root. |
 | `NOVA_PANEL_PORT` | Optional extra HTTPS port for the panel. |
+| `NOVA_XRAY_VERSION` | Xray version, for example `26.12.22`. Blank (or `latest`) uses the newest stable release. See [Xray version](#xray-version). |
 
 Leaving all of them blank is fine and is what most people do. They arrive in the
 container as empty variables, which the installer reads as "use the defaults":
@@ -89,6 +90,23 @@ read it from. And **a password you set here cannot contain `$`, `` ` ``, `\`,
 with that reason rather than installing a node whose password is not the one you
 chose. If you want one of those characters, leave the password blank and set it
 in the panel after the install.
+
+## Xray version
+
+Xray is not part of the image or the data volumes. It is downloaded when the
+container is created, so:
+
+- `docker compose restart` and a host reboot keep the version you have.
+- Recreating the container downloads Xray again. That happens after `down` then
+  `up`, after an upgrade, and after any change to `.env`. With a blank
+  `NOVA_XRAY_VERSION` you get the release that is newest at that moment.
+- A version set in `.env` is used every time. Setting it only in your shell is
+  not enough: the next `docker compose up` without it goes back to the newest.
+- If the version you set cannot be downloaded, the install stops and the log says
+  so. The node stays down until it can be downloaded or you clear the setting.
+
+Leave it blank unless you have a reason. An older version misses security fixes:
+releases before 26.12.22 can be crashed by anyone who can reach an XHTTP inbound.
 
 ## Where the install log is
 

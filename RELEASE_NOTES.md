@@ -1,10 +1,20 @@
+# Nova Server 1.95.0
+
+## Security update
+
+- Security update: customers can no longer reach services on the server itself over TCP. Please update soon. More hardening follows.
+- Xray and sing-box restart once after the update, so customers reconnect once. The update does not change the installed Xray version. If a core does not stay up on its new config, the old one comes back.
+- The database is readable by root only.
+- If a chosen DNS server stops answering, a new connection waits about 4 seconds on Xray 25.3.31 and newer.
+- After going back to 1.94.7, open Logs & Xray in the panel, choose a different Log level and save. Until then traffic and quotas are not counted. Saving another setting may not be enough.
+
 # Nova Server 1.94.7
 
-## Fewer Hysteria2, TUIC and NaiveProxy disconnects
+## Fewer Hysteria2 disconnects
 
-sing-box now restarts only when its configuration actually changes or when it is not running. Saving unrelated settings, such as an AmneziaWG change or a user edit that does not affect sing-box, no longer drops users connected over Hysteria2, TUIC or NaiveProxy.
-
-The uninstaller also removes the small marker file Nova keeps next to the sing-box configuration.
+- Saving an unrelated setting, such as the AmneziaWG outbound, no longer restarts sing-box, so Hysteria2, TUIC and NaiveProxy customers stay connected.
+- sing-box still restarts on its first apply, when its own configuration really changes, or when it is not running.
+- Nothing to do after updating. The first apply after the update restarts sing-box once to record its applied state.
 
 # Nova Server 1.94.6
 
