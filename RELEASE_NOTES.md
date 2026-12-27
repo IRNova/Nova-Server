@@ -1,3 +1,80 @@
+# Nova Server 1.96.0
+
+## Before you update
+
+**If you open SSH through a Nova tunnel, allow SSH from your own address before you update.**
+
+<div dir="rtl">
+
+**اگر از داخل یکی از تونل‌های ⁦Nova⁩ به ⁦SSH⁩ وصل می‌شوید، قبل از به‌روزرسانی ⁦SSH⁩ را برای آدرس اینترنتی خودتان باز کنید.**
+
+</div>
+
+**Если вы подключаетесь по SSH через туннель Nova, перед обновлением разрешите SSH со своего адреса.**
+
+After the update, new SSH connections through AmneziaWG, mieru or a DNS tunnel are refused.
+
+- **Update your nodes too.** A node keeps the old faults until it has this version.
+- Xray and sing-box restart once. Connections drop for a moment.
+- **If you installed a newer sing-box yourself, update with the install command, not with the Update button.** The button of 1.95.0 can put the older published sing-box over yours, and the automatic update of 1.95.0 does so too. The new installer keeps yours. This does not work in a Docker container that an older version set up. Create that container again. It then gets the published sing-box, not yours. Everywhere else, run this as root:
+
+  ```
+  bash <(curl -fsSL https://raw.githubusercontent.com/IRNova/Nova-Server/main/nova-node.sh)
+  ```
+
+- The update does not change your Xray version. The exception is Docker: a container that you create again gets the Xray of the new image. To keep a version, set `NOVA_XRAY_VERSION` (for example `v26.3.27`) before you create it.
+
+## What can stop working
+
+- **Open SOCKS and HTTP proxies are closed.** Until now, a SOCKS or HTTP inbound without customers let anybody in. It now waits until it has a customer. If you used one as an open proxy on purpose, it stops: give it a customer. Proxies from the JSON editor that listen only on localhost keep working.
+- **Some old Hysteria2 links stop.** Hysteria2 accepted customers after you had taken it away from them. It now refuses them. The panel lists who is affected, and you can give access back there.
+- **NaiveProxy and Soar leave the normal subscription link.** Most apps cannot read them, and some show an error. They also leave the base64 and v2ray links. NaiveProxy leaves the links for sing-box, Hiddify and Karing too, when the app is recognised by its name. Customers who use NaiveProxy or Soar need the Nova Client link, which you find beside the normal one. Customers who use Nova Client with their old link keep both. If their app updates through an older or self-made relay, both can be missing until it next updates directly.
+  - To bring them back for everybody, open Distribution and turn off "Only standard configs in the normal link".
+  - On a server with a self-signed certificate, the Nova Client link may be unable to carry NaiveProxy. The Health check names that inbound. Those customers keep their normal link in Nova Client.
+
+## Still open
+
+The main links on port 443 and the country exits still accept a customer you took them away from. Disabling or deleting the customer does stop them.
+
+## New
+
+- **Nova Client link.** Every customer has a second link for the Nova app: in the panel, on their page, in the Telegram bot and in the API. It needs Nova Client 1.12 or newer.
+- **Your brand as the subscription name**, in apps that show it.
+- **Automatic updates ask first when a core changes.** You get one message for each waiting release, in the panel and in Telegram, and confirm in the panel. This works from the next release on. Updates that change no core still install by themselves.
+- **A newer sing-box stays.** From this version on, an update no longer replaces it with an older published one. To go back on purpose, tick the older version in the update window, or run the installer with `NOVA_SINGBOX_OLDER=1`. In Docker, a container that you create again always gets the published sing-box.
+
+## Fixed
+
+- Security: a join token could change a node that another admin had added. If a node of yours shows as unverified for no reason, remove it and add it again.
+  - The new entry does not take over the inbounds of the old one. Place them on the node again.
+  - A node that another admin added has to be removed first.
+- Security: customers of mieru, AmneziaWG and the DNS tunnels can no longer reach the server's own and private addresses. This needs `iptables` on the server, and for mieru and the DNS tunnels `nft` works too. Without it these protocols keep running without this protection.
+  - Open Health after the update. It names the package that is missing.
+  - Docker containers from an older image have neither tool. Create the container again from the new image.
+- One Shadowsocks inbound with an old cipher or a wrong key no longer blocks changes on the whole server. On 1.95.0 a customer you deleted could stay connected because of it.
+- Shadowsocks inbounds with an old cipher work with customers.
+- Adding or changing a customer takes effect at once. On Hysteria2 and the other sing-box protocols, a change right after another one can take up to five seconds.
+- Customers who share an email are each charged for their own traffic.
+- Customers without an email can sign in to NaiveProxy after they refresh their subscription.
+- When a node cannot be added, the installer prints the reason, and you can run the same install command again. If the reason is the join token, take a new command from the panel.
+  - If you set a password on that server in the meantime, put it in front of the whole command: `NOVA_ADMIN_PASS='YourPassword'`. The same goes for a node that an older installer left unregistered. If you do not know its password, set one with `nova-passwd` first.
+- A Docker panel with a domain and no secret path no longer runs the installer again at every start.
+- The installer can run a second time in the same Docker container, where AmneziaWG used to stop it. This does not work in a container that an older version set up. Create that container again. It then gets the published sing-box.
+- VLESS, VMess and Trojan front links name a TLS fingerprint: yours if you set one, otherwise Chrome.
+- A customer record without an id no longer receives a WireGuard link. The one it received was your own. If you have such records, replace that key.
+
+## Going back
+
+You can go back to 1.95.0. Customers can still connect, and the open proxies are open again. A newer sing-box that you installed yourself is no longer protected from updates.
+
+The firewall rules for mieru and AmneziaWG stay, and 1.95.0 does not update them. A port you add later would then be refused through these tunnels. Remove the rules as root:
+
+```
+for g in mieru awg; do
+  if [ -f /usr/local/lib/nova/$g-guard.sh ]; then sh /usr/local/lib/nova/$g-guard.sh remove; fi
+done
+```
+
 # Nova Server 1.95.0
 
 ## Security update

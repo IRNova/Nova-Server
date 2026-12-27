@@ -189,15 +189,12 @@ else
     *[!0-9a-f]* | "") want="" ;;
     *) [ "${#want}" -eq 64 ] || want="" ;;
   esac
+  [ -n "$want" ] || die "Could not fetch the published sing-box checksum, so the download cannot be verified. Try again in a minute."
   tmpd="$(mktemp -d)"
   dl "$SINGBOX_URL" -o "$tmpd/sb.gz" || die "Could not download sing-box."
-  if [ -n "$want" ]; then
-    got="$(sha256sum "$tmpd/sb.gz" | awk '{print $1}')"
-    [ "$got" = "$want" ] || die "sing-box checksum mismatch; refusing to run it."
-    ok "checksum verified"
-  else
-    warn "No published checksum available; continuing without verifying it."
-  fi
+  got="$(sha256sum "$tmpd/sb.gz" | awk '{print $1}')"
+  [ "$got" = "$want" ] || die "sing-box checksum mismatch; refusing to run it."
+  ok "checksum verified"
   gzip -dc "$tmpd/sb.gz" > "$tmpd/sb" 2>/dev/null || die "The sing-box download was not readable."
   install -m 0755 "$tmpd/sb" "$BIN"
   rm -rf "$tmpd"
@@ -217,8 +214,27 @@ SID="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 # with this server.
 SNI="${NOVA_TRIAL_SNI:-www.datadoghq.com}"
 
-PUBIP="$(dl --max-time 6 https://api.ipify.org 2>/dev/null || dl --max-time 6 https://icanhazip.com 2>/dev/null || true)"
-PUBIP="$(printf '%s' "$PUBIP" | tr -d '[:space:]')"
+# The reply goes into the config and the printed links, so it has to be an
+# address and nothing else: a captive portal or an error page is not one.
+is_ip() {
+  printf '%s\n' "$1" | awk '
+    function v4(s,  p, n, i) { n = split(s, p, "."); if (n != 4) return 0
+      for (i = 1; i <= 4; i++) if (p[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || p[i] > 255) return 0
+      return 1 }
+    function v6(s,  p, n, i, gap) { if (s !~ /^[0-9A-Fa-f:]+$/ || s ~ /:::/ || s ~ /^:[^:]/ || s ~ /[^:]:$/) return 0
+      gap = gsub(/::/, ":@:", s); if (gap > 1) return 0
+      sub(/^:/, "", s); sub(/:$/, "", s); n = split(s, p, ":")
+      for (i = 1; i <= n; i++) if (p[i] != "@" && (p[i] == "" || length(p[i]) > 4)) return 0
+      return gap ? n <= 8 : n == 8 }
+    NR > 1 { bad = 1 }
+    { good = v4($0) || v6($0) }
+    END { exit !(good && !bad) }'
+}
+PUBIP=""
+for _url in https://api.ipify.org https://icanhazip.com; do
+  _ip="$(dl --max-time 6 "$_url" 2>/dev/null | head -c 256 | tr -d '[:space:]' || true)"
+  if is_ip "$_ip"; then PUBIP="$_ip"; break; fi
+done
 [ -n "$PUBIP" ] || die "Could not determine this server's public IP."
 
 # ---- config ------------------------------------------------------------------
@@ -260,6 +276,37 @@ add_in hy2 "$HIGH_PORT"
 # into this box's own neighbourhood: private ranges and the cloud metadata
 # address are refused, which costs nothing for a reachability test and closes
 # the one thing a leaked config could actually be abused for.
+#
+# An IPv6 address with a zone ("::1%lo") matches no range at all, so the last rule
+# refuses whatever has no plain address after that lookup.
+# The address rule does not see a hostname, so the name is resolved first. That
+# rule needs sing-box 1.11, and a node's own older binary may be reused here.
+# Without it the block below can be walked around, so an older core is refused.
+# awk reads to the end: leaving early can fail the pipe and refuse a good core.
+if ! printf '%s\n' "$("$BIN" version 2>/dev/null || true)" | awk '
+    !found && /version [0-9]+\.[0-9]+\./ { split($0, a, "version "); split(a[2], v, "."); found = 1
+      ok = v[1] + 0 > 1 || (v[1] + 0 == 1 && v[2] + 0 >= 11) }
+    END { exit !ok }'; then
+  die "The sing-box on this server is older than 1.11 and cannot run a safe trial. Update it from the Nova panel first."
+fi
+# Every address of this server too, because from here a connection to one of them
+# would skip the firewall. A server can have several, and its public one may be
+# on the provider's side only, so the detected address is added to what the
+# system reports. The local routing table also holds whole ranges that are
+# answered here, and the subnet addresses that lead here. Each IPv4 address is listed in its ::ffff: form as well.
+# Read once: an address added while the trial runs is not in the list.
+own="$({ echo "local $PUBIP"
+         ip -o addr show 2>/dev/null || true
+         ip -4 route show table local 2>/dev/null || true
+         ip -6 route show table local 2>/dev/null || true; } | awk '
+  { here = $1 ~ /^(local|anycast|broadcast)$/; a = here ? $2 : ($3 == "inet" || $3 == "inet6") ? $4 : "" }
+  !here { sub(/\/.*/, "", a) }
+  a !~ /^[0-9A-Fa-f.:]+(\/[0-9]+)?$/ || a !~ /[.:]/ || seen[a]++ { next }
+  { n = split(a, p, "/"); four = p[1] !~ /:/; len = n > 1 ? p[2] : four ? 32 : 128
+    printf "%s\"%s/%d\"", sep, p[1], len; sep = ","
+    if (four) printf ",\"::ffff:%s/%d\"", p[1], 96 + len
+    if (NR > 1) found = 1 }
+  END { exit !found }')" || die "Could not read this server's own addresses (is iproute2 installed?), so a safe trial is not possible."
 cat > "$TRIAL_DIR/config.json" <<EOF
 {
   "log": { "level": "error" },
@@ -271,7 +318,14 @@ cat > "$TRIAL_DIR/config.json" <<EOF
   ],
   "route": {
     "rules": [
-      { "ip_cidr": ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"], "outbound": "no" }
+      { "domain": ["localhost"], "outbound": "no" },
+      { "action": "resolve" },
+      { "ip_cidr": ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8","0.0.0.0/8","169.254.0.0/16","::1/128","::/128","fc00::/7","fe80::/10",
+                    "::ffff:10.0.0.0/104","::ffff:172.16.0.0/108","::ffff:192.168.0.0/112","::ffff:127.0.0.0/104","::ffff:0.0.0.0/104","::ffff:169.254.0.0/112",
+                    "100.64.0.0/10","192.0.0.0/24","198.18.0.0/15","::ffff:100.64.0.0/106","::ffff:192.0.0.0/120","::ffff:198.18.0.0/111",
+                    "168.63.129.16/32","::ffff:168.63.129.16/128","224.0.0.0/4","240.0.0.0/4","::ffff:224.0.0.0/100","::ffff:240.0.0.0/100","fec0::/10","ff00::/8",
+                    "64:ff9b::/96","64:ff9b:1::/48",$own], "outbound": "no" },
+      { "ip_cidr": ["0.0.0.0/0","::/0"], "invert": true, "outbound": "no" }
     ],
     "final": "out"
   }

@@ -17,7 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive container=docker
 # that make no sense in a container so systemd boots cleanly.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      systemd systemd-sysv curl ca-certificates iproute2 kmod sudo openssl \
+      systemd systemd-sysv curl ca-certificates iproute2 iptables kmod sudo openssl \
  && rm -rf /var/lib/apt/lists/* \
  && rm -f /lib/systemd/system/multi-user.target.wants/* \
           /etc/systemd/system/*.wants/* \

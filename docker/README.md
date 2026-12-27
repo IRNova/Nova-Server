@@ -100,6 +100,7 @@ container is created, so:
 - Recreating the container downloads Xray again. That happens after `down` then
   `up`, after an upgrade, and after any change to `.env`. With a blank
   `NOVA_XRAY_VERSION` you get the release that is newest at that moment.
+- Updating Nova from the panel inside the container keeps the Xray it has.
 - A version set in `.env` is used every time. Setting it only in your shell is
   not enough: the next `docker compose up` without it goes back to the newest.
 - If the version you set cannot be downloaded, the install stops and the log says
@@ -148,6 +149,8 @@ A Nova node is a VPN appliance, not a plain web app:
   why the compose file mounts `/lib/modules` read-only and runs privileged. If
   you do not need AmneziaWG, you can try replacing `privileged: true` with
   `cap_add: [NET_ADMIN, SYS_ADMIN]`.
+  Keep `NET_ADMIN` in any case: Nova uses it to set the firewall rules of mieru
+  and Smart DNS. Without it Health shows a warning.
 
 ## What a container node cannot do
 

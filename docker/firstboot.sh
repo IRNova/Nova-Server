@@ -27,17 +27,22 @@ runtime_present() {
     && [ -x /usr/local/bin/nova-passwd ]
 }
 
-panel_base() {
-  local panel_path=""
+# "<host> <path>", each "-" when there is none. A panel with a domain answers only
+# as that name; asked as an address it shows its decoy page. So the checks below ask
+# by the name, but connect to this container and never look the name up.
+panel_address() {
+  local address=""
   if [ -s "$DB" ] && [ -s /opt/nova-node-agent/src/kv/sqlite.mjs ]; then
-    panel_path="$(
+    address="$(
       NOVA_DB="$DB" node -e '
         import("/opt/nova-node-agent/src/kv/sqlite.mjs").then(async ({ openKv }) => {
           const kv = openKv(process.env.NOVA_DB);
           try {
             const s = JSON.parse(await kv.get("network-settings.json") || "{}");
+            const h = String(s.host || "").replace(/:\d+$/, "");
             const p = String(s.panelPath || "").replace(/^\/+|\/+$/g, "");
-            process.stdout.write(/^[A-Za-z0-9_-]{3,64}$/.test(p) ? p : "");
+            process.stdout.write((/^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(h) ? h : "-")
+              + " " + (/^[A-Za-z0-9_-]{3,64}$/.test(p) ? p : "-"));
           } finally {
             kv.close();
           }
@@ -45,7 +50,7 @@ panel_base() {
       ' 2>/dev/null || true
     )"
   fi
-  printf 'http://127.0.0.1:8088%s' "${panel_path:+/$panel_path}"
+  printf '%s\n' "${address:-- -}"
 }
 
 database_ready() {
@@ -94,9 +99,11 @@ runtime_healthy() {
   systemctl start nova-agent >/dev/null 2>&1 || return 1
   systemctl start xray >/dev/null 2>&1 || return 1
 
-  local base response front_response front_port panel_suffix
-  base="$(panel_base)"
-  panel_suffix="${base#http://127.0.0.1:8088}"
+  local host path status_path response front_response front_port
+  read -r host path <<< "$(panel_address)"
+  if [ "$host" = - ]; then host=127.0.0.1; fi
+  status_path=/install/status
+  if [ "$path" != - ]; then status_path="/$path$status_path"; fi
   front_port="$(
     awk -F= '$1 == "NOVA_FRONT_PORT" { print $2; exit }' /etc/nova/agent.env 2>/dev/null || true
   )"
@@ -104,13 +111,13 @@ runtime_healthy() {
     ""|*[!0-9]*) front_port=443 ;;
   esac
   for _ in $(seq 1 40); do
-    response="$(curl -fsS "$base/install/status" 2>/dev/null || true)"
+    response="$(curl -fsS --noproxy "*" --connect-to "::127.0.0.1:8088" "http://$host:8088$status_path" 2>/dev/null || true)"
     case "$response" in
       *'"build":"nova-node-agent/'*)
         if database_ready && systemctl is-active --quiet xray; then
           front_response="$(
-            curl -kfsS --max-time 3 \
-              "https://127.0.0.1:$front_port$panel_suffix/install/status" 2>/dev/null || true
+            curl -kfsS --noproxy "*" --max-time 3 --connect-to "::127.0.0.1:$front_port" \
+              "https://$host:$front_port$status_path" 2>/dev/null || true
           )"
           case "$front_response" in
             *'"build":"nova-node-agent/'*) return 0 ;;

@@ -75,6 +75,39 @@ mark_owned() {
 
 [ "$(id -u)" = 0 ] || die "Please run as root (sudo)."
 
+# One run at a time. Two at once share the database, the units and, for a node, the
+# API token: each would withdraw the one the other has just registered.
+#
+# A helper holds the lock and lets go within a second of this shell being gone. An
+# inherited descriptor would not do: what a killed run leaves behind (apt, curl)
+# would keep it, and the next run would wait for that.
+INSTALL_LOCK=/run/nova-install.lock
+INSTALL_LOCK_WAIT=600
+if command -v flock >/dev/null 2>&1; then
+  exec 8< <(
+    exec </dev/null 2>/dev/null
+    # Root only: whoever can read the file can hold the lock.
+    umask 077
+    rc=0
+    flock -E 75 -w "$INSTALL_LOCK_WAIT" "$INSTALL_LOCK" \
+      sh -c 'echo held; while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$$" || rc=$?
+    if [ "$rc" = 75 ]; then echo busy; else echo none; fi
+  )
+  LOCKED=""
+  read -r -t 3 -u 8 LOCKED || true
+  if [ -z "$LOCKED" ]; then
+    say "Another Nova install is running on this server. Waiting for it to finish (up to $((INSTALL_LOCK_WAIT / 60)) minutes)..."
+    read -r -u 8 LOCKED || true
+  fi
+  case "$LOCKED" in
+    held) ;;
+    busy) die "Another Nova install is still running, so this one stopped without changing anything. Run it again when the other one has finished." ;;
+    *) warn "Could not take the install lock. Do not start a second install before this one has finished." ;;
+  esac
+else
+  warn "The flock command is missing. Do not start a second install before this one has finished."
+fi
+
 # Is another package manager holding apt's locks?
 #
 # A freshly created cloud VPS runs its own apt on boot (cloud-init, and
@@ -355,6 +388,13 @@ if command -v apt-get >/dev/null 2>&1; then
   apt-get install -y curl unzip ca-certificates openssl tar psmisc >/dev/null 2>&1 \
     || apt-get install -y curl unzip ca-certificates openssl tar >/dev/null 2>&1 \
     || die "Could not install prerequisites via apt-get."
+  # The firewall rules that keep mieru and Smart DNS customers away from this
+  # server's own and private addresses need it, and small images ship without.
+  # Installing it adds no rule. Not fatal: the health page says what is missing.
+  if ! command -v iptables >/dev/null 2>&1; then
+    apt-get install -y --no-install-recommends iptables >/dev/null 2>&1 \
+      || warn "Could not install iptables. If you use mieru or Smart DNS, install it later with: apt-get install -y iptables"
+  fi
 else
   die "This installer targets Debian/Ubuntu (apt-get not found)."
 fi
@@ -508,8 +548,11 @@ xray_installer() {
 #
 # NOVA_XRAY_VERSION picks one version instead of the newest. Unset is the right
 # choice for almost everyone: older releases miss security fixes, among them the
-# XHTTP crash fixed in 26.12.22 (XTLS/Xray-core#7578). A server that already has
-# xray is never changed by it.
+# XHTTP crash fixed in 26.12.22 (XTLS/Xray-core#7578). This script never
+# changes an xray that is already there. Only the agent can, after an update, and
+# only in a release that has this switched on: src/xray/update.mjs decides. The
+# version named here is recorded, and the agent always leaves a server with a
+# recorded version alone.
 xray_version_valid() {
   [[ "$1" = latest || "$1" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
 }
@@ -822,6 +865,14 @@ if [ -d /usr/local/etc/xray ]; then
     chmod 0640 /usr/local/etc/xray/config.json
   fi
 fi
+# Same for the access log. A recreated container keeps its config but not
+# /var/log, and the first config test, which runs as root, then left a log that
+# only root can write. Xray could not start and :443 stayed closed.
+# nobody owns that directory, so root creates the file only when the name is free
+# (noclobber opens it exclusively) and never follows a link that waits there.
+mkdir -p /var/log/nova
+( set -C; : > /var/log/nova/access.log ) 2>/dev/null || true
+chown -h nobody:nogroup /var/log/nova /var/log/nova/access.log 2>/dev/null || true
 if [ -n "$xray_unit_user" ] && [ "$xray_unit_user" != "nobody" ]; then
   say "Pinning the xray service user to nobody (its unit runs it as $xray_unit_user)"
   install -d -m 0755 "${NOVA_SYSTEMD_DIR:-/etc/systemd/system}/xray.service.d"
@@ -971,9 +1022,14 @@ if [ "$sb_need" = 1 ] && [ -z "$sb_want" ]; then
   sb_need=0
 fi
 
+# x.y.z, from the first line only: the next one names the Go version. Empty for a
+# build without a number.
+sb_version() {
+  { "$1" version 2>/dev/null || true; } | sed -n '1s/^sing-box version v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'
+}
 if [ "$sb_need" = 1 ]; then
   if [ "$sb_replacing" = 1 ]; then
-    say "Updating sing-box (Hysteria2)"
+    say "Checking and updating sing-box (Hysteria2)"
   else
     say "Installing sing-box (Hysteria2)"
   fi
@@ -1010,8 +1066,29 @@ if [ "$sb_need" = 1 ]; then
         rm -f "$sb_tmp"
         break
       fi
+      # Another checksum is another build, not a newer one. A newer sing-box that
+      # somebody installed here stays, unless the admin asks for the older one.
+      # Ceiling: such a server downloads the published one again on every run.
+      sb_from="" sb_to=""
+      if [ "$sb_replacing" = 1 ] && [ "$sb_wrong_arch" = 0 ]; then
+        sb_from="$(sb_version "$SINGBOX_BIN")"
+        sb_to="$(sb_version "$sb_tmp")"
+      fi
+      if [ -n "$sb_from" ] && [ -n "$sb_to" ] && [ "$sb_from" != "$sb_to" ] \
+         && [ "$(printf '%s\n%s\n' "$sb_from" "$sb_to" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "$sb_from" ]; then
+        if [ "${NOVA_SINGBOX_OLDER:-0}" = 1 ]; then
+          warn "Replacing sing-box $sb_from with the OLDER $sb_to, because NOVA_SINGBOX_OLDER=1 is set. Fixes and features that only $sb_from has will be gone."
+        else
+          warn "sing-box $sb_from on this server is newer than the published $sb_to, so it stays. To install the older one anyway, run this installer again with NOVA_SINGBOX_OLDER=1."
+          rm -rf "$sb_dir"
+          rm -f "$sb_tmp"
+          break
+        fi
+      fi
     fi
     if [ -x "$sb_tmp" ] && mv -f "$sb_tmp" "$SINGBOX_BIN"; then
+      # A newer one that the agent once put aside must not come back over this choice.
+      if [ "${NOVA_SINGBOX_OLDER:-0}" = 1 ]; then rm -f "$SINGBOX_BIN.nova-keep"; fi
       mark_owned sing-box-nova
       rm -rf "$sb_dir"
       # /etc/nova does not exist yet on a fresh install: it is created much
@@ -1320,8 +1397,12 @@ EOF
   # Publish the source only after both its key and package restriction exist.
   awg_replace "$awg_work/source" "$awg_source" || return 1
   apt-get update >>"$awg_work/install.log" 2>&1 || return 1
-  apt-get install -y --no-install-recommends linux-headers-"$(uname -r)" \
-    amneziawg amneziawg-tools dkms >>"$awg_work/install.log" 2>&1 || return 1
+  awg_wanted=(linux-headers-"$(uname -r)" amneziawg amneziawg-tools dkms)
+  # A container gets the modules of its host read-only. It can use one the host has
+  # and cannot build one, and the kernel headers stay half installed there: every
+  # later apt run in that container fails, and the installer with it.
+  if [ -d /lib/modules ] && [ ! -w /lib/modules ]; then awg_wanted=(amneziawg-tools); fi
+  apt-get install -y --no-install-recommends "${awg_wanted[@]}" >>"$awg_work/install.log" 2>&1 || return 1
   awg_keep=1
 )
 
@@ -1823,6 +1904,26 @@ case "${STATS_OPTOUT:-}" in
   *) die "STATS_OPTOUT must be 1 or 0." ;;
 esac
 KEEP_OPTOUT="$(grep -hE '^STATS_OPTOUT=[A-Za-z0-9]+$' "$CERT_DIR/agent.env" 2>/dev/null | tail -n 1 || true)"
+# The chosen Xray version is kept, so that the agent's Xray update leaves a server
+# alone whose owner picked another one. Not set at all: an earlier choice stays.
+# Empty or "latest": it is lifted. Docker always sets it, so its .env decides.
+# Read as src/xray/update.mjs reads it, quotes included. A choice that is not a
+# version is kept too, because the agent then leaves Xray alone and says why.
+KEEP_XRAY="$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?NOVA_XRAY_VERSION[[:space:]]*=(.*)$/\2/p' "$CERT_DIR/agent.env" 2>/dev/null | tail -n 1 | tr -cd 'A-Za-z0-9._-' || true)"
+KEEP_XRAY="${KEEP_XRAY#v}"
+case "$KEEP_XRAY" in
+  ""|latest) KEEP_XRAY="" ;;
+  *) KEEP_XRAY="NOVA_XRAY_VERSION=$KEEP_XRAY" ;;
+esac
+if [ -n "${NOVA_XRAY_VERSION+set}" ]; then
+  if [ "${NOVA_XRAY_VERSION:-latest}" = latest ]; then
+    KEEP_XRAY=""
+  elif xray_version_valid "$NOVA_XRAY_VERSION"; then
+    KEEP_XRAY="NOVA_XRAY_VERSION=${NOVA_XRAY_VERSION#v}"
+  else
+    warn "NOVA_XRAY_VERSION is not a full version such as 26.12.22, so it was not recorded."
+  fi
+fi
 cat > "$CERT_DIR/agent.env" <<ENV
 NOVA_DB=$DB_DIR/nova.db
 NOVA_PORT=${NOVA_AGENT_PORT:-8088}
@@ -1831,6 +1932,7 @@ NOVA_POLL_MS=30000
 NOVA_XRAY_API=127.0.0.1:${NOVA_XRAY_API_PORT:-10085}
 NOVA_XRAY_BIN=$XRAY_BIN
 ENV
+if [ -n "$KEEP_XRAY" ]; then printf '%s\n' "$KEEP_XRAY" >> "$CERT_DIR/agent.env"; fi
 [ -n "${STATS_OPTOUT:-}" ] && printf 'STATS_OPTOUT=%s\n' "$STATS_OPTOUT" >> "$CERT_DIR/agent.env"
 [ -z "${STATS_OPTOUT:-}" ] && [ -n "$KEEP_OPTOUT" ] && printf '%s\n' "$KEEP_OPTOUT" >> "$CERT_DIR/agent.env"
 # Custom front port (443 was taken): the agent fronts xray here and every link uses it.
@@ -1923,6 +2025,12 @@ systemctl enable nova-agent >/dev/null 2>&1 || true
 # "enable --now" would NOT pick up freshly extracted code. restart starts it when
 # stopped and reloads new code when running, so re-running the one-liner also
 # updates an existing node.
+#
+# The stamp says that a release was just installed, as the agent's own updater
+# does. It is how the agent sees that a re-run of the same version is an update
+# too, and tries an older Xray again if this release moves Xray at all
+# (maybeUpdateXray in src/server.mjs).
+printf '{"ok":true,"at":%s000}\n' "$(date +%s)" > /opt/nova-update-status 2>/dev/null || true
 systemctl restart nova-agent >/dev/null 2>&1 || die "Could not start nova-agent."
 
 # A reinstall can start with an existing secret panel path in the persistent DB.
@@ -1996,7 +2104,9 @@ done
 # install status reports configured=false. The persisted nodeMode setting is
 # authoritative during an idempotent runtime restore and prevents the installer
 # from reopening or replaying first-claim and enrollment.
+STAYED_MANAGED=0
 if [ "$PERSISTED_NODE_MODE" = 1 ]; then
+  if [ "$NODE_MODE" = 1 ]; then STAYED_MANAGED=1; fi
   CONFIGURED=true
   NODE_MODE=0
   NOVA_INSTALL_RESUME=0
@@ -2010,6 +2120,39 @@ fi
 ok "agent running"
 
 # ---- configure the panel -----------------------------------------------------
+# A node install the main panel refused leaves a password that this script made up
+# and never showed, so the same command could not sign in when it was run again.
+# The file holds a digest of that stored password and of the panel the node was
+# meant for. While both still match, nobody has set a password here, so it is
+# replaced by another made-up one, the way nova-passwd does. As soon as somebody
+# sets a password, or the command is for another panel, it does not match: the first
+# panel can hold a token of this server already, so that needs NOVA_ADMIN_PASS.
+UNSHOWN_PASS_FILE="$CERT_DIR/node-join-pending"
+# Only for a password this script made up, never for one a person chose. Writes the
+# digest of the stored password if it is still that one, and an empty file if not.
+remember_unshown_pass() {
+  (umask 077; printf '%s' "$1" | NOVA_DB="$DB_DIR/nova.db" JOIN_URL="${NOVA_JOIN_URL%/}" node -e '
+    Promise.all([import("/opt/nova-node-agent/src/kv/sqlite.mjs"), import("/opt/nova-node-agent/src/auth.mjs")]).then(async ([{ openKv }, { passwordMark, verifyPasswordHash }]) => {
+      const kv = openKv(process.env.NOVA_DB);
+      try {
+        const p = await kv.get("admin_pass");
+        if (verifyPasswordHash(p, require("fs").readFileSync(0, "utf8"))) process.stdout.write(passwordMark(p, process.env.JOIN_URL));
+      } finally { kv.close(); }
+    }).catch(() => {});
+  ' > "$UNSHOWN_PASS_FILE" 2>/dev/null) || true
+}
+RETRY_JOIN=0
+if [ "$CONFIGURED" = true ] && [ "$NODE_MODE" = 1 ] && [ -z "${NOVA_ADMIN_PASS:-}" ] && [ -s "$UNSHOWN_PASS_FILE" ]; then
+  NEW_PASS="$(openssl rand -hex 16)"
+  # Compares and replaces in one step, so a password somebody sets right now stays.
+  # On stdin, so that it is in no process list.
+  if printf '%s' "$NEW_PASS" | NOVA_DB="$DB_DIR/nova.db" NOVA_EXPECT_MARK="$(cat "$UNSHOWN_PASS_FILE")" NOVA_EXPECT_FOR="${NOVA_JOIN_URL%/}" \
+      node /opt/nova-node-agent/bin/reset-password.mjs >/dev/null 2>&1; then
+    remember_unshown_pass "$NEW_PASS"
+    NOVA_ADMIN_PASS="$NEW_PASS"
+    RETRY_JOIN=1
+  fi
+fi
 ADMIN_PASS="${NOVA_ADMIN_PASS:-$(openssl rand -base64 12 | tr -dc 'A-Za-z0-9' | head -c 14)}"
 UA='User-Agent: Nova/1.0.0 (desktop; sing-box)'
 CJ="$(mktemp)"
@@ -2022,7 +2165,9 @@ if [ "$CONFIGURED" = true ] && [ "${NOVA_INSTALL_RESUME:-0}" = 1 ]; then
 fi
 
 say "Setting up the panel"
-if [ "$CONFIGURED" = true ]; then
+if [ "$RETRY_JOIN" = 1 ]; then
+  ok "continuing the node install that was not registered"
+elif [ "$CONFIGURED" = true ]; then
   # Genuinely already configured (a re-install): keep the existing password.
   warn "Panel already configured; keeping the existing password."
   ADMIN_PASS="(unchanged from a previous install)"
@@ -2055,8 +2200,14 @@ fi
 LOGIN_OK=0
 if [ "${NOVA_ADMIN_PASS:-}" != "" ]; then
   LOGIN_BODY="$(json_body password string "$NOVA_ADMIN_PASS")"
-  if curl -fsS -c "$CJ" -X POST "$B/login" -H "$UA" -H 'Content-Type: application/json' \
-    --data-binary @- <<< "$LOGIN_BODY" >/dev/null 2>&1; then
+  # As the panel's own hostname, for the reason given at HOSTARG: a panel with a
+  # domain and no secret path answers a sign-in under any other name with a decoy
+  # page. curl would keep a cookie received that way for that name only, and the
+  # requests below go to the loopback address, so the session is written down for it.
+  if curl -fsS $HOSTARG -D - -o /dev/null -X POST "$B/login" -H "$UA" -H 'Content-Type: application/json' \
+      --data-binary @- <<< "$LOGIN_BODY" 2>/dev/null \
+      | tr -d '\r' | sed -nE $'s|^[Ss]et-[Cc]ookie: auth=([^;]+);.*|127.0.0.1\tFALSE\t/\tFALSE\t0\tauth\t\\1|p' > "$CJ" \
+      && [ -s "$CJ" ]; then
     LOGIN_OK=1
   fi
 fi
@@ -2136,7 +2287,13 @@ SUBTOKEN="$(curl -fsS -b "$CJ" "$B/admin/network-settings.json" -H "$UA" 2>/dev/
 # Create a local API token, register with the main panel, then lock this node
 # (nodeMode = stub page + no sign-in). The parent drives it over that API token.
 ENROLLED=0
+LOCKED_NODE=""
 if [ "$NODE_MODE" = 1 ]; then
+  # Before the attempt, so that an interrupted one can be repeated too. A password
+  # the operator chose is theirs to pass again.
+  if [ "$FRESH_SETUP" = 1 ] && [ -z "${NOVA_ADMIN_PASS:-}" ]; then
+    remember_unshown_pass "$ADMIN_PASS"
+  fi
   say "Registering this node with ${NOVA_JOIN_URL}"
   NODE_PORT_SFX=""; [ "${FRONT_PORT:-443}" != 443 ] && NODE_PORT_SFX=":$FRONT_PORT"
   NODE_URL="https://$(url_host "$HOST")$NODE_PORT_SFX"
@@ -2145,10 +2302,12 @@ if [ "$NODE_MODE" = 1 ]; then
     NODE_CERT_DER="$(openssl x509 -in "$CERT_DIR/origin.pem" -outform DER 2>/dev/null | base64 -w0 2>/dev/null || true)"
   fi
   # Mint an owner-scoped API token on this node for the parent to use.
-  NODE_TOKEN="$(curl -fsS -b "$CJ" -X POST "$B/admin/api-tokens" -H "$UA" -H 'Content-Type: application/json' \
-    -d '{"name":"fleet-parent","role":"owner"}' 2>/dev/null | grep -oE '"token":"[^"]+"' | cut -d'"' -f4 || true)"
+  NODE_TOKEN_RESP="$(curl -fsS -b "$CJ" -X POST "$B/admin/api-tokens" -H "$UA" -H 'Content-Type: application/json' \
+    -d '{"name":"fleet-parent","role":"owner"}' 2>/dev/null || true)"
+  NODE_TOKEN="$(printf '%s' "$NODE_TOKEN_RESP" | grep -oE '"token":"[^"]+"' | cut -d'"' -f4 || true)"
+  NODE_TOKEN_ID="$(printf '%s' "$NODE_TOKEN_RESP" | grep -oE '"id":"[^"]+"' | cut -d'"' -f4 || true)"
   if [ -z "$NODE_TOKEN" ]; then
-    warn "Could not create an API token; this node was NOT registered. It still runs as a standalone panel."
+    warn "Could not sign in to the panel on this server to create an API token; this node was NOT registered. It still runs as a standalone panel."
   elif [ "$INSECURE" = true ] && [ -z "$NODE_CERT_DER" ]; then
     warn "Could not read this node's TLS certificate; enrollment was stopped before sending its owner token."
   elif [ -n "${NOVA_JOIN_PIN:-}" ] && [[ ! "$NOVA_JOIN_PIN" =~ ^sha256//[A-Za-z0-9+/]{43}=$ ]]; then
@@ -2164,10 +2323,14 @@ if [ "$NODE_MODE" = 1 ]; then
     if [ -n "${NOVA_JOIN_PIN:-}" ]; then
       ENROLL_TLS=(-k --pinnedpubkey "$NOVA_JOIN_PIN")
     fi
-    ERESP="$(curl -fsS ${ENROLL_TLS[@]+"${ENROLL_TLS[@]}"} -X POST "${NOVA_JOIN_URL%/}/nodes/enroll" -H 'Content-Type: application/json' --data-binary @- <<< "$EBODY" 2>/dev/null || true)"
+    # No -f here: a refusal comes with its reason, and the operator needs to read it.
+    ERESP="$(curl -sS ${ENROLL_TLS[@]+"${ENROLL_TLS[@]}"} -X POST "${NOVA_JOIN_URL%/}/nodes/enroll" -H 'Content-Type: application/json' --data-binary @- <<< "$EBODY" 2>/dev/null || true)"
     case "$ERESP" in
       *'"ok":true'*) ENROLLED=1; ok "node registered with the main panel" ;;
-      *) warn "The main panel did not accept the enrollment (token expired or address unreachable). Response: ${ERESP:-none}" ;;
+      *)
+        # Only the reason, without control characters: the answer can also be a whole page of a proxy.
+        EWHY="$(printf '%s' "$ERESP" | tr -d '\000-\037\177' | sed -nE 's/.*"error":"(([^"\\]|\\.)*)".*/\1/p' | cut -c1-300 || true)"
+        warn "The main panel did not accept the enrollment. Reason: ${EWHY:-no usable answer from the panel (token expired or address unreachable)}" ;;
     esac
   fi
   # Only lock the node (nodeMode = no sign-in) and drop the temp password AFTER a
@@ -2175,19 +2338,66 @@ if [ "$NODE_MODE" = 1 ]; then
   # password and nodeMode off so the operator can still sign in locally or add the
   # node by hand, instead of orphaning it (no parent control AND no local login).
   if [ "$ENROLLED" = 1 ]; then
-    curl -fsS -b "$CJ" -X POST "$B/admin/network-settings.json" -H "$UA" -H 'Content-Type: application/json' \
-      -d '{"nodeMode":true}' >/dev/null 2>&1 || true
-    NOVA_DB="$DB_DIR/nova.db" node -e 'import("/opt/nova-node-agent/src/kv/sqlite.mjs").then(async m=>{const kv=m.openKv(process.env.NOVA_DB);await kv.delete("admin_pass");}).catch(()=>{})' >/dev/null 2>&1 || true
+    # Earlier attempts each left an owner token, some of them already sent to a
+    # panel that refused. Only the one the main panel has just accepted stays.
+    if [ -n "$NODE_TOKEN_ID" ]; then
+      OLD_TOKENS="$(curl -fsS -b "$CJ" "$B/admin/api-tokens" -H "$UA" 2>/dev/null | KEEP="$NODE_TOKEN_ID" node -e '
+        let s = ""; process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+          try { for (const t of JSON.parse(s).tokens) if (t.name === "fleet-parent" && t.id !== process.env.KEEP && /^[\w-]+$/.test(t.id)) console.log(t.id); } catch {}
+        })' 2>/dev/null || true)"
+      for id in $OLD_TOKENS; do
+        curl -fsS -b "$CJ" -X POST "$B/admin/api-tokens" -H "$UA" -H 'Content-Type: application/json' \
+          -d "{\"action\":\"revoke\",\"id\":\"$id\"}" >/dev/null 2>&1 \
+          || warn "Could not withdraw an API token from an earlier attempt."
+      done
+    fi
+    # The local password goes only when the stored settings say that this is a managed
+    # node. Without either, nobody could sign in here and nothing would say why.
+    for i in 1 2 3 4 5; do
+      curl -fsS -b "$CJ" -X POST "$B/admin/network-settings.json" -H "$UA" -H 'Content-Type: application/json' \
+        -d '{"nodeMode":true}' >/dev/null 2>&1 || true
+      LOCKED_NODE="$(NOVA_DB="$DB_DIR/nova.db" node -e '
+        import("/opt/nova-node-agent/src/kv/sqlite.mjs").then(async ({ openKv }) => {
+          const kv = openKv(process.env.NOVA_DB);
+          try {
+            if (JSON.parse(await kv.get("network-settings.json") || "{}").nodeMode !== true) return;
+            await kv.delete("admin_pass");
+            process.stdout.write("yes");
+          } finally { kv.close(); }
+        }).catch(() => {});
+      ' 2>/dev/null || true)"
+      if [ "$LOCKED_NODE" = yes ]; then break; fi
+      sleep 1
+    done
+    if [ "$LOCKED_NODE" = yes ]; then rm -f "$UNSHOWN_PASS_FILE"; fi
   fi
   rm -f "$CJ"
   sleep 2
   echo
-  if [ "$ENROLLED" = 1 ]; then
+  if [ "$ENROLLED" = 1 ] && [ "$LOCKED_NODE" != yes ]; then
+    printf '%s\n' "${c_yel}${c_bld}This node is registered, but its own panel is still open for sign-in.${c_rst}"
+    echo
+    printf '  %-16s %s\n' "Node address:" "$NODE_URL"
+    printf '  %-16s %s\n' "Registered to:" "$NOVA_JOIN_URL"
+    printf '  %s\n' "The main panel can manage it, but managed mode could not be switched on here, so the"
+    printf '  %s\n' "local password was kept. Take a new install command from the Nodes page of the main"
+    printf '  %s\n' "panel and run it on this server. If you chose a password for this server, put"
+    printf '  %s\n' "NOVA_ADMIN_PASS='YourPassword' in front of it."
+    printf '  %s\n' "If nobody knows the password, set a new one first:  nova-passwd 'YourPassword'"
+  elif [ "$ENROLLED" = 1 ]; then
     printf '%s\n' "${c_grn}${c_bld}Nova managed node is ready.${c_rst}"
     echo
     printf '  %-16s %s\n' "Node address:" "$NODE_URL"
     printf '  %-16s %s\n' "Registered to:" "$NOVA_JOIN_URL"
     printf '  %s\n' "Manage this node from that panel's Nodes page. It has no panel of its own."
+  elif [ -z "$NODE_TOKEN" ]; then
+    printf '%s\n' "${c_yel}${c_bld}This server was NOT registered as a node.${c_rst}"
+    echo
+    printf '  %s\n' "It has a panel of its own, and that panel stays as it is."
+    printf '  %s\n' "To make it a node, put the password of that panel in front of the install command:"
+    printf '  %s\n' "  NOVA_ADMIN_PASS='YourPassword' <the whole install command>"
+    printf '  %s\n' "If nobody knows the password, set a new one first:  nova-passwd 'YourPassword'"
+    printf '  %s\n' "As a node it has no panel of its own any more."
   else
     printf '%s\n' "${c_yel}${c_bld}Node installed, but NOT registered.${c_rst}"
     echo
@@ -2195,7 +2405,10 @@ if [ "$NODE_MODE" = 1 ]; then
     printf '  %s\n' "panel (Nodes > add manually), use this address and API token:"
     printf '  %-16s %s\n' "Node address:" "$NODE_URL"
     printf '  %-16s %s\n' "API token:" "${NODE_TOKEN:-<none minted; re-run Add node for a fresh one-liner>}"
+    printf '  %s\n' "If that panel already lists this address, do not add it a second time. Run this"
+    printf '  %s\n' "install command again instead, so the node keeps its inbounds."
     printf '  %s\n' "For local sign-in on this box, set a password:  nova-passwd 'YourPassword'"
+    printf '  %s\n' "After that, put NOVA_ADMIN_PASS='YourPassword' in front of the install command."
   fi
   echo
   exit 0
@@ -2280,6 +2493,14 @@ PANEL_URL="https://$URL_HOST$PORT_SFX/"
 echo
 printf '%s\n' "${c_grn}${c_bld}Nova node is ready.${c_rst}"
 echo
+if [ "$STAYED_MANAGED" = 1 ]; then
+  printf '  %s\n' "${c_yel}${c_bld}This server is already a node of a main panel, and it stayed with that panel.${c_rst}"
+  printf '  %s\n' "The join command was not used: nothing was registered with ${NOVA_JOIN_URL}."
+  printf '  %s\n' "To move it, remove it on the Nodes page of its current panel first. If Nova is"
+  printf '  %s\n' "still on this server after that, run nova-uninstall. Then run the join command again."
+  echo
+  exit 0
+fi
 printf '  %-16s %s\n' "Server address:" "$HOST"
 if [ "${FIRST_RUN:-0}" = 1 ]; then
   printf '  %-16s %s\n' "Admin password:" "you set it on first visit (see below)"

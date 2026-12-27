@@ -53,7 +53,13 @@ done
 if owned mita; then /usr/local/bin/mita stop >/dev/null 2>&1 || true; fi
 if owned sing-box-service; then systemctl disable --now sing-box >/dev/null 2>&1 || true; fi
 if owned psiphon; then systemctl disable --now psiphon >/dev/null 2>&1 || true; fi
-if owned awg-config; then systemctl disable --now awg-quick@awg0 >/dev/null 2>&1 || true; fi
+if owned awg-config; then
+  systemctl disable --now awg-quick@awg0 >/dev/null 2>&1 || true
+  # The tunnel can also be up without its unit being active.
+  if ip link show awg0 >/dev/null 2>&1; then
+    awg-quick down awg0 >/dev/null 2>&1 || ip link del awg0 >/dev/null 2>&1 || true
+  fi
+fi
 if owned tor; then
   systemctl disable --now tor >/dev/null 2>&1 || true
 fi
@@ -142,6 +148,41 @@ for ipt in iptables ip6tables; do
     "$ipt" -X NOVA_SDNS_OUT >/dev/null 2>&1 || true
   fi
 done
+# The guards of mieru and the two DNS tunnel servers: the jump, the chain, the
+# nft table and the script. Always Nova's own names, so an owner's rules are
+# never matched. They have to go before the accounts they are written for do.
+for guard in mieru:mita:NOVA_MIERU_OUT masterdns:nova-masterdns:NOVA_MASTERDNS_OUT cottendns:nova-cottendns:NOVA_COTTENDNS_OUT; do
+  IFS=: read -r g_name g_user g_chain <<GUARD
+$guard
+GUARD
+  for ipt in iptables ip6tables; do
+    if command -v "$ipt" >/dev/null 2>&1; then
+      while "$ipt" -D OUTPUT -m owner --uid-owner "$g_user" -j "$g_chain" >/dev/null 2>&1; do :; done
+      "$ipt" -F "$g_chain" >/dev/null 2>&1 || true
+      "$ipt" -X "$g_chain" >/dev/null 2>&1 || true
+    fi
+  done
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table ip "nova_$g_name" >/dev/null 2>&1 || true
+    nft delete table ip6 "nova_$g_name" >/dev/null 2>&1 || true
+  fi
+  rm -rf "/run/nova-$g_name-guard" "/run/nova-$g_name-guard.lock" "/usr/local/lib/nova/$g_name-guard.sh"
+done
+# The AmneziaWG guard: two chains for what comes in from awg0. They stay for as
+# long as that tunnel does, because its customers can still connect.
+if ip link show awg0 >/dev/null 2>&1; then
+  warn "the awg0 tunnel is still up, so its firewall rules were kept. To remove them later: sh /usr/local/lib/nova/awg-guard.sh remove"
+else
+  if command -v iptables >/dev/null 2>&1; then
+    while iptables -D INPUT -i awg0 -j NOVA_AWG_IN >/dev/null 2>&1; do :; done
+    while iptables -D FORWARD -i awg0 -j NOVA_AWG_FWD >/dev/null 2>&1; do :; done
+    for chain in NOVA_AWG_IN NOVA_AWG_FWD; do
+      iptables -F "$chain" >/dev/null 2>&1 || true
+      iptables -X "$chain" >/dev/null 2>&1 || true
+    done
+  fi
+  rm -rf /run/nova-awg-guard /run/nova-awg-guard.lock /usr/local/lib/nova/awg-guard.sh
+fi
 if owned tproxyServer; then rm -f /usr/local/bin/tproxy-server /usr/local/lib/nova/tproxy-server.version; fi
 if owned mtprotoproxy; then rm -f /usr/local/lib/nova/mtprotoproxy.py; fi
 rm -rf /opt/nova-node-agent /opt/masterdnsvpn /opt/cottendns
@@ -152,8 +193,10 @@ if owned sing-box-config; then rm -f /etc/sing-box/config.json; fi
 # Only Nova writes the applied marker, so it goes whether or not the config was ours.
 rm -f /etc/sing-box/config.json.applied
 # Copies a config change that was cut short leaves behind. They hold credentials.
-for f in /etc/sing-box/config.json /usr/local/etc/xray/config.json; do rm -f "$f.nova-old" "$f.nova-old.part" "$f.nova-old.for" "$f.nova-lock"; done
+for f in /etc/sing-box/config.json /usr/local/etc/xray/config.json; do rm -f "$f.nova-old" "$f.nova-old.part" "$f.nova-old.for" "$f.nova-lock" "$f.nova-next" "$f.nova-xray" "$f.nova-xray.new"; done
 rmdir /etc/sing-box 2>/dev/null || true
+# The Xray that an update replaced.
+rm -f /usr/local/bin/xray.nova-old /usr/local/bin/xray.nova-prev
 if owned psiphon; then
   rm -f /etc/psiphon/psiphon-tunnel-core-x86_64
   rm -f /etc/psiphon/psiphon-tunnel-core-arm64 /etc/psiphon/psiphon.config
@@ -171,7 +214,7 @@ for artifact in sing-box-nova grpcurl backhaul backpack rathole wstunnel mtg mtg
   if owned "$artifact"; then rm -f "/usr/local/bin/$artifact"; fi
 done
 # What an engine update that was killed half way leaves behind.
-if owned sing-box-nova; then rm -f "/usr/local/bin/sing-box-nova.nova-prev" "/usr/local/bin/sing-box-nova.nova-prev.pid"; fi
+if owned sing-box-nova; then rm -f "/usr/local/bin/sing-box-nova.nova-prev" "/usr/local/bin/sing-box-nova.nova-prev.pid" "/usr/local/bin/sing-box-nova.nova-keep" "/usr/local/bin/sing-box-nova.nova-keep.new"; fi
 # The two service accounts, but only the ones Nova created. `userdel` refuses
 # while a process is still running, which is why the units are stopped above.
 # Either marker: `mtg` on a node enrolled before 1.45.0, `mtgMulti` after it.
@@ -185,6 +228,8 @@ fi
 if owned mita; then userdel mita >/dev/null 2>&1 || true; fi
 if owned tproxyServer; then userdel nova-tgweb >/dev/null 2>&1 || true; fi
 userdel nova-smartdns >/dev/null 2>&1 || true
+userdel nova-masterdns >/dev/null 2>&1 || true
+userdel nova-cottendns >/dev/null 2>&1 || true
 rm -f /usr/local/bin/nova-passwd /usr/local/bin/nova-access /usr/local/bin/nova-unlock
 rm -f /usr/local/bin/nova-tgbot /usr/local/bin/nova-uninstall
 rm -f /etc/sysctl.d/99-nova-net.conf
